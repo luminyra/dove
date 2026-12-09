@@ -1,0 +1,81 @@
+# dove
+
+At-least-once event delivery for Go 1.27. A publisher sends messages and a
+consumer runs an idempotent handler for each delivery. A source belongs to one
+topic and consumer group. Replicas in the same group share work.
+
+## Process an order
+
+```go
+broker := dove.NewMemory()
+source, err := broker.Subscribe("orders.created", "payments")
+if err != nil {
+    return err
+}
+consumer := dove.NewConsumer(source, chargeOrder, dove.ConsumerConfig{
+    MaxAttempts: 5,
+    DeadLetter:  broker,
+})
+app.Add(srv.Serve("payments", consumer))
+```
+
+Publish an order with `broker.Publish(ctx, dove.Message{Topic: "orders.created",
+Key: orderID, Payload: body})`. Unless supplied, the publisher sets a UUIDv7 ID
+and the publication time. Use the same application-supplied ID when retrying
+a publish with an uncertain outcome. Store handled IDs with business effects
+so a repeated delivery cannot charge twice.
+
+The consumer acknowledges a successful handler. Errors and panics trigger
+redelivery after `resil.Retry.Backoff`. A permanent error or the last attempt
+publishes to `<topic>.dlq`, preserving the ID, payload, and headers and adding
+`dove-original-topic`, `dove-error`, and `dove-attempt`. When publishing the dead
+letter fails the original remains eligible for another attempt. Without a
+dead-letter publisher, the consumer logs the exhausted delivery and acknowledges
+it. Use `dove.LogAttrs` with an obs log handler to include the topic, message ID,
+attempt, group and, when available, `messaging.system`.
+
+Concurrency defaults to one, the handler deadline to 30 seconds, and the
+attempt limit to five. A handler should honor its context. Shutdown stops
+fetching and waits for active handlers. Close cancels them and closes the
+source. Each handler can extract tracing context from the message's Headers.
+
+## Payloads, ordering and batches
+
+Use `dove.Encode` to select a codec at publication. `dove.Typed` reads the content type through a codec registry and treats decoding errors as permanent. A message without this header uses the first registered codec.
+
+Each `Fetch(ctx, max)` returns between one and max receipts. Call `Ack(ctx)` on success or `Nack(ctx, delay)` to request redelivery. Use `OrderByKey` to retry a failed key in place while other lanes keep working. Start checks for a key-ordered source. `NewBatchConsumer` groups messages by count or elapsed time since the first receipt. A `BatchError` identifies individual failures by index. Handlers must tolerate retries.
+
+`dove.Guard` adapts a circuit breaker or limiter into middleware. Memory and NATS implement `dove.RejectableDelivery`. Calling `Reject(ctx, delay)` schedules redelivery and increments the group's rejection count. The consumer checks `Attempt() - Rejected()` against its failure budget. Application headers stay independent of the count.
+
+With the default ordering, the consumer calls `Reject` for a policy rejection, including a rejected index in a `BatchError`. For a delivery without this capability, it calls `Nack` and logs one warning per consumer. Those rejections count toward the attempt limit. With `OrderByKey`, the consumer holds the receipt and retries the handler in place so a later message with the same key waits. Rejections during that wait are accounted for locally.
+
+Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source implementing `dove.DescribedSource` supplies the messaging system, topic and group through `Describe()`. A single-message handler also receives the message ID and one-based attempt. A batch handler receives the subscription fields, with an empty message ID and a zero attempt.
+
+`dove.Dedup` takes a store and group name. Its in-process store bounds memory, leases in-flight IDs and evicts completed records in LRU order. An evicted ID may be handled again. Set the lease longer than the handler timeout. Store completion and application writes in one transaction for durable, effectively-once effects.
+
+`dove.Supports` checks optional features before deployment. Memory schedules by DeliverAt, suppresses repeated IDs within a topic, supports atomic batches and pins an active key to a single replica. Its broker and source expose the parent broker through As with a pointer to a *Memory; its delivery exposes a snapshot through a *Message.
+
+## Choose a source
+
+- **Memory** keeps topic history in process and supports consumer groups and
+  delayed redelivery. Storage lasts for the lifetime of the broker.
+- **NATS JetStream** opens an existing stream with `nats.NewBroker`. Enable
+  `AllowMsgSchedules` for server-side delivery schedules. Ordinary publications
+  deduplicate each topic and message ID within the stream's duplicate window.
+  Numbered partition subjects and renewable KV claims keep one replica per
+  active key. Configure the same partition count on each replica. The legacy
+  unpartitioned `nats.NewSource` resumes the original named durable.
+  Atomic batches require one stream with `AllowAtomicPublish`. Servers from
+  2.12.1 support the message ID header inside a batch. The transport module
+  requires `coll` v0.1.1 for batch preparation.
+
+Run `go run ./examples/orders` for an in-process example. Run `make check` for
+the root, NATS and outbox modules. The `integration-nats` and
+`integration-outbox` targets start disposable Docker servers and exercise
+their actual delivery and transaction semantics.
+
+## Commit an event with an order
+
+Apply `outbox.Schema(dialect)` in a migration and open the outbox with the application's SQL database. Stage the event with `box.Publisher(tx).Publish(ctx, message)` before committing the order transaction. Register `box.Relay(broker, outbox.RelayConfig{})` as a service endpoint. The relay polls every 500 milliseconds by default, preserves order per key, and retries after a failure.
+
+A crash between broker publication and SQL commit can resend the same ID. For SQL side effects, wrap the handler with `dove.Dedup(outbox.DedupStore(box), cfg)` and call `outbox.CompleteTx(ctx, tx, key)` before committing. The runnable [payment example](outbox/example_test.go) handles the same event twice.

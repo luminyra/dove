@@ -1,0 +1,290 @@
+// Package nats implements dove publishing and durable pull subscriptions with JetStream.
+package nats
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/luminyra/coll"
+	"github.com/luminyra/dove"
+	"github.com/luminyra/dove/internal/envelope"
+	"github.com/luminyra/errs"
+	natsgo "github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// Config selects the existing stream, durable group and optional key partitions.
+type Config struct {
+	// JS is the application's JetStream connection. The caller owns it.
+	JS jetstream.JetStream `json:"-"`
+	// Stream contains the destination subjects and any scheduling subjects.
+	Stream string `json:"stream" env:"NATS_STREAM"`
+	// Topic is the logical destination for NewSource.
+	Topic string `json:"topic" env:"NATS_TOPIC"`
+	// Group identifies the durable subscriber group for NewSource.
+	Group string `json:"group" env:"NATS_GROUP"`
+	// Timeout bounds setup and internal requests. Zero selects five seconds.
+	Timeout time.Duration `json:"timeout" env:"NATS_TIMEOUT" default:"5s"`
+	// AckWait sets the durable acknowledgement deadline. Zero uses the server default.
+	AckWait time.Duration `json:"ack_wait" env:"NATS_ACK_WAIT"`
+	// Partitions routes keys across this many numbered subjects. Zero uses the original subject.
+	Partitions int `json:"partitions" env:"NATS_PARTITIONS"`
+}
+
+func (cfg *Config) validate() error {
+	if cfg.JS == nil || cfg.Stream == "" || cfg.Partitions < 0 || cfg.AckWait < 0 || cfg.Timeout < 0 {
+		return errors.New("dove/nats: invalid stream configuration")
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = 5 * time.Second
+	}
+	return nil
+}
+
+func unavailable(feature string) error {
+	return errs.Wrap(dove.ErrUnsupported, "dove/nats: "+feature, dove.Feature.Attr(feature))
+}
+
+func token(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		fmt.Fprintf(h, "%d:%s", len(p), p)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+type broker struct {
+	cfg           Config
+	info          jetstream.StreamConfig
+	atomicRequest func(context.Context, *natsgo.Msg) (*natsgo.Msg, error)
+	mu            sync.RWMutex
+	closed        bool
+	sources       map[*Source]struct{}
+}
+
+// NewBroker opens the configured stream and discovers its enabled publishing capabilities.
+func NewBroker(cfg Config) (dove.Broker, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout)
+	defer cancel()
+	stream, err := cfg.JS.Stream(ctx, cfg.Stream)
+	if err != nil {
+		return nil, err
+	}
+	b := &broker{cfg: cfg, info: stream.CachedInfo().Config, sources: make(map[*Source]struct{})}
+	if b.info.AllowAtomicPublish {
+		conn := cfg.JS.Conn()
+		if supportsBatchIDs(conn.ConnectedServerVersion()) {
+			b.atomicRequest = conn.RequestMsgWithContext
+		}
+	}
+	return b, nil
+}
+
+func (b *broker) As(target any) bool {
+	switch p := target.(type) {
+	case *jetstream.JetStream:
+		if p != nil {
+			*p = b.cfg.JS
+			return true
+		}
+	case *[]dove.Capability:
+		if p != nil {
+			caps := []dove.Capability{dove.CapPublishDedup}
+			if b.info.AllowMsgSchedules {
+				caps = append(caps, dove.CapDelay)
+			}
+			if b.atomicRequest != nil {
+				caps = append(caps, dove.CapAtomic)
+			}
+			if b.cfg.Partitions > 0 {
+				caps = append(caps, dove.CapKeyOrder)
+			}
+			*p = caps
+			return true
+		}
+	}
+	return false
+}
+
+func (b *broker) Subscribe(topic, group string) (dove.Source, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, io.ErrClosedPipe
+	}
+	cfg := b.cfg
+	cfg.Topic, cfg.Group = topic, group
+	s, err := newSource(cfg, &b.info, false)
+	if err != nil {
+		return nil, err
+	}
+	b.sources[s] = struct{}{}
+	s.onClose = func() { b.mu.Lock(); delete(b.sources, s); b.mu.Unlock() }
+	return s, nil
+}
+
+func (b *broker) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	sources := slices.Collect(maps.Keys(b.sources))
+	b.mu.Unlock()
+	var failures []error
+	for _, s := range sources {
+		if err := s.Close(); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// Publisher sends messages using the application's JetStream connection.
+type Publisher struct{ js jetstream.JetStream }
+
+// NewPublisher creates a publisher without binding it to one stream.
+func NewPublisher(js jetstream.JetStream) *Publisher { return &Publisher{js: js} }
+
+// Publish sends each message and waits for its stream acknowledgement.
+func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
+	if p.js == nil {
+		return errors.New("dove/nats: missing JetStream")
+	}
+	raw := make([]*natsgo.Msg, 0, len(msgs))
+	for _, m := range msgs {
+		var info *jetstream.StreamConfig
+		if m.DeliverAt.After(time.Now()) {
+			name, err := p.js.StreamNameBySubject(ctx, m.Topic)
+			if err != nil {
+				return err
+			}
+			st, err := p.js.Stream(ctx, name)
+			if err != nil {
+				return err
+			}
+			info = &st.CachedInfo().Config
+		}
+		msg, err := wireMessage(m, 0, info)
+		if err != nil {
+			return err
+		}
+		raw = append(raw, msg)
+	}
+	return publish(ctx, p.js, raw)
+}
+
+func (b *broker) Publish(ctx context.Context, msgs ...dove.Message) error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return io.ErrClosedPipe
+	}
+	raw, err := b.prepare(msgs)
+	if err != nil {
+		return err
+	}
+	return publish(ctx, b.cfg.JS, raw)
+}
+
+func (b *broker) prepare(ms []dove.Message) ([]*natsgo.Msg, error) {
+	return coll.TryMap(ms, func(m dove.Message) (*natsgo.Msg, error) {
+		return wireMessage(m, b.cfg.Partitions, &b.info)
+	})
+}
+
+func publish(ctx context.Context, js jetstream.JetStream, raw []*natsgo.Msg) error {
+	for _, msg := range raw {
+		if _, err := js.PublishMsg(ctx, msg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func matches(subject, filter string) bool {
+	parts, pattern := strings.Split(subject, "."), strings.Split(filter, ".")
+	for i, t := range pattern {
+		if i >= len(parts) {
+			return false
+		}
+		if t == ">" {
+			return true
+		}
+		if t != "*" && t != parts[i] {
+			return false
+		}
+	}
+	return len(parts) == len(pattern)
+}
+
+func containsSubject(cfg *jetstream.StreamConfig, subject string) bool {
+	return slices.ContainsFunc(cfg.Subjects, func(filter string) bool { return matches(subject, filter) })
+}
+
+func wireMessage(m dove.Message, parts int, info *jetstream.StreamConfig) (*natsgo.Msg, error) {
+	if m.Topic == "" || strings.ContainsAny(m.Topic, "*> \t\r\n") || slices.Contains(strings.Split(m.Topic, "."), "") {
+		return nil, errors.New("dove/nats: invalid topic")
+	}
+	dest := m.Topic
+	if parts > 0 {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(m.Key))
+		dest += "." + strconv.FormatUint(uint64(h.Sum32())%uint64(parts), 10)
+	}
+	if info != nil && !containsSubject(info, dest) {
+		return nil, unavailable("stream")
+	}
+	m.ID, m.Time = envelope.Stamp(m.ID, m.Time)
+	raw := natsgo.NewMsg(dest)
+	raw.Data = m.Payload
+	for k, v := range m.Headers {
+		if !protocolHeader(k) {
+			raw.Header.Set(k, v)
+		}
+	}
+	raw.Header.Set("Dove-Id", m.ID)
+	raw.Header.Set("Dove-Key", m.Key)
+	raw.Header.Set("Dove-Time", m.Time.Format(time.RFC3339Nano))
+	raw.Header.Set("Dove-Topic", m.Topic)
+	id := token(m.Topic, m.ID)
+	raw.Header.Set(jetstream.MsgIDHeader, id)
+	if !m.DeliverAt.IsZero() {
+		raw.Header.Set("Dove-Deliver-At", m.DeliverAt.Format(time.RFC3339Nano))
+	}
+	if m.DeliverAt.After(time.Now()) {
+		schedule := m.Topic + "._mq_due." + id
+		if info == nil || !info.AllowMsgSchedules || !containsSubject(info, schedule) {
+			return nil, unavailable("delay")
+		}
+		raw.Subject = schedule
+		// JetStream's one-shot scheduler uses whole seconds. Round towards
+		// the future to preserve the earliest-delivery contract.
+		due := m.DeliverAt.UTC().Round(0)
+		if due.Nanosecond() != 0 {
+			due = due.Truncate(time.Second).Add(time.Second)
+		}
+		raw.Header.Set(jetstream.ScheduleHeader, "@at "+due.Format(time.RFC3339))
+		raw.Header.Set(jetstream.ScheduleTargetHeader, dest)
+	}
+	return raw, nil
+}
+
+func protocolHeader(k string) bool {
+	k = strings.ToLower(k)
+	switch k {
+	case "dove-id", "dove-key", "dove-time", "dove-topic", "dove-deliver-at":
+		return true
+	}
+	return strings.HasPrefix(k, "nats-")
+}

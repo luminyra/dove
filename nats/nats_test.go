@@ -1,0 +1,595 @@
+package nats
+
+import (
+	"context"
+	"errors"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/luminyra/dove"
+	natsgo "github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+var fail = errors.New("broker failure")
+
+type fakeStream struct {
+	jetstream.Stream
+	cfg jetstream.StreamConfig
+}
+
+func (s *fakeStream) CachedInfo() *jetstream.StreamInfo { return &jetstream.StreamInfo{Config: s.cfg} }
+
+type fakeJS struct {
+	jetstream.JetStream
+	stream    fakeStream
+	raw       []*natsgo.Msg
+	failures  map[string]error
+	buckets   map[string]*fakeKV
+	consumers []*fakeConsumer
+	cc        []jetstream.ConsumerConfig
+}
+
+func fixture() (*fakeJS, Config) {
+	j := &fakeJS{stream: fakeStream{cfg: jetstream.StreamConfig{Subjects: []string{"orders", "orders.>"}, AllowMsgSchedules: true, Replicas: 1}}, failures: map[string]error{}, buckets: map[string]*fakeKV{}}
+	return j, Config{JS: j, Stream: "ORDERS", Topic: "orders", Group: "payments"}
+}
+func (j *fakeJS) Stream(context.Context, string) (jetstream.Stream, error) {
+	return &j.stream, j.failures["stream"]
+}
+func (j *fakeJS) StreamNameBySubject(context.Context, string) (string, error) {
+	return "ORDERS", j.failures["subject"]
+}
+func (j *fakeJS) PublishMsg(_ context.Context, m *natsgo.Msg, _ ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	j.raw = append(j.raw, m)
+	return nil, j.failures["publish"]
+}
+func (j *fakeJS) CreateOrUpdateConsumer(_ context.Context, _ string, c jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	j.cc = append(j.cc, c)
+	f := new(fakeConsumer)
+	j.consumers = append(j.consumers, f)
+	return f, j.failures["consumer"]
+}
+func (j *fakeJS) CreateOrUpdateKeyValue(_ context.Context, c jetstream.KeyValueConfig) (jetstream.KeyValue, error) {
+	if err := j.failures["createKV"]; err != nil {
+		return nil, err
+	}
+	k := j.buckets[c.Bucket]
+	if k == nil {
+		k = &fakeKV{data: make(map[string][]byte), failures: map[string]error{}}
+		j.buckets[c.Bucket] = k
+	}
+	return k, nil
+}
+func (j *fakeJS) KeyValue(_ context.Context, b string) (jetstream.KeyValue, error) {
+	if err := j.failures["openKV"]; err != nil {
+		return nil, err
+	}
+	if k := j.buckets[b]; k != nil {
+		return k, nil
+	}
+	return nil, jetstream.ErrBucketNotFound
+}
+
+type fakeEntry struct {
+	jetstream.KeyValueEntry
+	data []byte
+}
+
+func (e fakeEntry) Value() []byte { return e.data }
+
+type fakeKV struct {
+	mu sync.Mutex
+	jetstream.KeyValue
+	data     map[string][]byte
+	failures map[string]error
+	revision uint64
+}
+
+func (k *fakeKV) Get(_ context.Context, key string) (jetstream.KeyValueEntry, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if err := k.failures["get"]; err != nil {
+		return nil, err
+	}
+	if v, ok := k.data[key]; ok {
+		return fakeEntry{data: v}, nil
+	}
+	return nil, jetstream.ErrKeyNotFound
+}
+func (k *fakeKV) Put(_ context.Context, key string, v []byte) (uint64, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.write(key, v)
+}
+func (k *fakeKV) write(key string, v []byte) (uint64, error) {
+
+	if err := k.failures["put"]; err != nil {
+		return 0, err
+	}
+	k.data[key] = v
+	k.revision++
+	return k.revision, nil
+}
+func (k *fakeKV) Create(ctx context.Context, key string, v []byte, _ ...jetstream.KVCreateOpt) (uint64, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if err := k.failures["create"]; err != nil {
+		return 0, err
+	}
+	if _, ok := k.data[key]; ok {
+		return 0, jetstream.ErrKeyExists
+	}
+	return k.write(key, v)
+}
+func (k *fakeKV) Update(ctx context.Context, key string, v []byte, rev uint64) (uint64, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if err := k.failures["update"]; err != nil {
+		return 0, err
+	}
+	return k.write(key, v)
+}
+func (k *fakeKV) Purge(_ context.Context, key string, _ ...jetstream.KVDeleteOpt) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.data, key)
+	return k.failures["purge"]
+}
+func (k *fakeKV) Delete(_ context.Context, key string, _ ...jetstream.KVDeleteOpt) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.data, key)
+	return k.failures["delete"]
+}
+
+type fakeMsg struct {
+	jetstream.Msg
+	raw                *natsgo.Msg
+	meta               jetstream.MsgMetadata
+	ack, nak, progress int
+	delay              time.Duration
+	failures           map[string]error
+}
+
+func makeMsg() *fakeMsg {
+	return &fakeMsg{raw: natsgo.NewMsg("orders"), meta: jetstream.MsgMetadata{Stream: "ORDERS", NumDelivered: 1, Timestamp: time.Now()}, failures: map[string]error{}}
+}
+func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) { return &m.meta, m.failures["metadata"] }
+func (m *fakeMsg) Data() []byte                              { return m.raw.Data }
+func (m *fakeMsg) Headers() natsgo.Header                    { return m.raw.Header }
+func (m *fakeMsg) Subject() string                           { return m.raw.Subject }
+func (m *fakeMsg) DoubleAck(context.Context) error           { m.ack++; return m.failures["ack"] }
+func (m *fakeMsg) NakWithDelay(delay time.Duration) error {
+	m.nak++
+	m.delay = delay
+	return m.failures["nak"]
+}
+func (m *fakeMsg) Nak() error        { m.nak++; return nil }
+func (m *fakeMsg) InProgress() error { m.progress++; return m.failures["progress"] }
+
+type batch struct {
+	msgs chan jetstream.Msg
+	err  error
+}
+
+func incoming(ms ...jetstream.Msg) *batch {
+	ch := make(chan jetstream.Msg, len(ms))
+	for _, m := range ms {
+		ch <- m
+	}
+	close(ch)
+	return &batch{msgs: ch}
+}
+func (b *batch) Messages() <-chan jetstream.Msg { return b.msgs }
+func (b *batch) Error() error                   { return b.err }
+
+type fakeConsumer struct {
+	jetstream.Consumer
+	batch, wait []*batch
+	err         error
+}
+
+func (f *fakeConsumer) FetchNoWait(int) (jetstream.MessageBatch, error) {
+	if len(f.batch) == 0 {
+		return incoming(), f.err
+	}
+	b := f.batch[0]
+	f.batch = f.batch[1:]
+	return b, f.err
+}
+func (f *fakeConsumer) Fetch(int, ...jetstream.FetchOpt) (jetstream.MessageBatch, error) {
+	if len(f.wait) == 0 {
+		return &batch{msgs: make(chan jetstream.Msg)}, f.err
+	}
+	b := f.wait[0]
+	f.wait = f.wait[1:]
+	return b, f.err
+}
+
+func requireOK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func requireError(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Fatalf("got %v, want %v", err, want)
+	}
+}
+func sourceFor(t *testing.T, cfg Config) *Source {
+	t.Helper()
+	s, err := NewSource(cfg)
+	requireOK(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+func brokerFor(t *testing.T, cfg Config) dove.Broker {
+	t.Helper()
+	b, err := NewBroker(cfg)
+	requireOK(t, err)
+	t.Cleanup(func() { _ = b.Close() })
+	return b
+}
+func fetch(t *testing.T, s dove.Source, n int) []dove.Delivery {
+	t.Helper()
+	ds, err := s.Fetch(t.Context(), n)
+	requireOK(t, err)
+	return ds
+}
+
+func TestRoundTripAndSettlements(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		s := sourceFor(t, cfg)
+		defer s.Close()
+		if js.cc[0].Durable != cfg.Group || js.cc[0].FilterSubject != cfg.Topic || js.cc[0].AckPolicy != jetstream.AckExplicitPolicy || s.KeyOrdered() {
+			t.Fatal(js.cc)
+		}
+		m := dove.Message{Topic: "orders", Key: "o7", Payload: []byte("paid"), Headers: map[string]string{"traceparent": "trace"}, DeliverAt: time.Now().Add(-time.Second)}
+		requireOK(t, NewPublisher(js).Publish(t.Context(), m))
+		raw := makeMsg()
+		raw.raw = js.raw[0]
+		raw.meta.NumDelivered = 3
+		noHeart := incoming()
+		noHeart.err = jetstream.ErrNoHeartbeat
+		js.consumers[0].wait = []*batch{noHeart, incoming(raw)}
+		d := fetch(t, s, 5)[0]
+		var native jetstream.Msg
+		var c jetstream.Consumer
+		if got := s.Describe(); got != (dove.SourceInfo{System: "nats", Topic: cfg.Topic, Group: cfg.Group}) {
+			t.Fatal(got)
+		}
+		if !s.As(&c) || c != js.consumers[0] || s.As((*[]jetstream.Consumer)(nil)) || !d.As(&native) || native != raw || d.As((*jetstream.Msg)(nil)) || d.As(t) {
+			t.Fatal("native handles")
+		}
+		got := d.Message()
+		if got.Topic != m.Topic || got.ID == "" || got.Key != m.Key || string(got.Payload) != "paid" || !maps.Equal(got.Headers, m.Headers) || got.Time.IsZero() || got.DeliverAt != m.DeliverAt || d.Attempt() != 3 {
+			t.Fatal(got)
+		}
+		raw.raw.Header.Del("Dove-Time")
+		raw.raw.Header.Del("Dove-Topic")
+		raw.raw.Header.Del("Dove-Id")
+		if got := d.Message(); !got.Time.Equal(raw.meta.Timestamp) || got.ID == "" || got.Topic != m.Topic {
+			t.Fatal(got)
+		}
+		requireOK(t, d.(dove.RejectableDelivery).Reject(t.Context(), time.Second))
+		if raw.delay != time.Second || d.Ack(t.Context()) == nil {
+			t.Fatal("settled receipt reused")
+		}
+		js.consumers[0].batch = []*batch{incoming(raw)}
+		d = fetch(t, s, 4)[0]
+		if d.(dove.RejectableDelivery).Rejected() != 1 || !maps.Equal(d.Message().Headers, m.Headers) {
+			t.Fatal(d.Message())
+		}
+		requireOK(t, d.(dove.RejectableDelivery).Reject(t.Context(), 0))
+		js.consumers[0].batch = []*batch{incoming(raw)}
+		d = fetch(t, s, 4)[0]
+		if d.(dove.RejectableDelivery).Rejected() != 2 || !maps.Equal(d.Message().Headers, m.Headers) {
+			t.Fatal(d.Message())
+		}
+		requireOK(t, d.Ack(t.Context()))
+		if raw.ack != 1 {
+			t.Fatal(raw.ack)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		requireError(t, d.Nack(ctx, 0), context.Canceled)
+		_, err := s.Fetch(ctx, 1)
+		requireError(t, err, context.Canceled)
+		_, err = s.Fetch(ctx, 0)
+		if err == nil {
+			t.Fatal("bad limit")
+		}
+		requireOK(t, s.Close())
+		_, err = s.Fetch(t.Context(), 1)
+		requireError(t, err, io.ErrClosedPipe)
+	})
+}
+
+func TestPublishSchedulingAndCapabilities(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		cfg.Partitions = 3
+		b := brokerFor(t, cfg)
+		var native jetstream.JetStream
+		if !b.As(&native) || native != js || b.As((*jetstream.JetStream)(nil)) || b.As((*[]dove.Capability)(nil)) {
+			t.Fatal("native jetstream")
+		}
+		if !dove.Supports(b, dove.CapDelay) || !dove.Supports(b, dove.CapKeyOrder) || !dove.Supports(b, dove.CapPublishDedup) {
+			t.Fatal("capabilities")
+		}
+		m := dove.Message{Topic: "orders", ID: "stable", Key: "k", DeliverAt: time.Now().Add(1200 * time.Millisecond), Headers: map[string]string{"Nats-Fake": "bad", "Dove-Id": "bad", "dove-error": "keep"}}
+		requireOK(t, b.Publish(t.Context(), m, m))
+		r := js.raw[0]
+		if !strings.HasPrefix(r.Subject, "orders._mq_due.") || r.Header.Get(jetstream.ScheduleTargetHeader) == "" || r.Header.Get(jetstream.MsgIDHeader) != js.raw[1].Header.Get(jetstream.MsgIDHeader) || r.Header.Get("Dove-Id") != "stable" || r.Header.Get("Nats-Fake") != "" || r.Header.Get("dove-error") != "keep" {
+			t.Fatal(r)
+		}
+		due, err := time.Parse(time.RFC3339, strings.TrimPrefix(r.Header.Get(jetstream.ScheduleHeader), "@at "))
+		requireOK(t, err)
+		if due.Before(m.DeliverAt) || due.Sub(m.DeliverAt) >= time.Second {
+			t.Fatal(due)
+		}
+		p := NewPublisher(js)
+		m.DeliverAt = due
+		requireOK(t, p.Publish(t.Context(), m))
+		for _, reason := range []string{"subject", "stream", "publish"} {
+			js.failures[reason] = fail
+			requireError(t, p.Publish(t.Context(), m), fail)
+			delete(js.failures, reason)
+		}
+		js.stream.cfg.AllowMsgSchedules = false
+		requireError(t, p.Publish(t.Context(), m), dove.ErrUnsupported)
+		js.stream.cfg.AllowMsgSchedules = true
+		js.stream.cfg.Subjects = []string{"orders"}
+		requireError(t, p.Publish(t.Context(), m), dove.ErrUnsupported)
+		requireError(t, b.Publish(t.Context(), dove.Message{Topic: "other"}), dove.ErrUnsupported)
+		if err := b.Publish(t.Context(), dove.Message{Topic: "orders.."}); err == nil {
+			t.Fatal("invalid subject")
+		}
+		if err := p.Publish(t.Context(), dove.Message{}); err == nil {
+			t.Fatal("empty topic")
+		}
+		if err := NewPublisher(nil).Publish(t.Context(), m); err == nil {
+			t.Fatal("missing js")
+		}
+		if !matches("orders.created", "orders.*") || matches("orders", "orders.>") || matches("orders.created.now", "orders.*") {
+			t.Fatal("subject filter")
+		}
+		js.stream.cfg.Subjects = []string{"orders.>"}
+		arg := &js.stream.cfg
+		_, err = wireMessage(m, 0, arg)
+		requireError(t, err, dove.ErrUnsupported)
+		m.Topic = "orders.created"
+		_, err = wireMessage(m, 0, nil)
+		requireError(t, err, dove.ErrUnsupported)
+		requireOK(t, b.Close())
+		requireError(t, b.Publish(t.Context(), m), io.ErrClosedPipe)
+		_, err = b.Subscribe("a", "b")
+		requireError(t, err, io.ErrClosedPipe)
+	})
+}
+
+func TestPartitionHandoffAndRenew(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		cfg.Partitions = 2
+		cfg.AckWait = 3 * time.Second
+		b := brokerFor(t, cfg)
+		active, err := b.Subscribe("orders.kind", "g")
+		requireOK(t, err)
+		defer b.Close()
+		s := active.(*Source)
+		var all []jetstream.Consumer
+		var one jetstream.Consumer
+		if !s.As(&all) || len(all) != 2 || s.As(&one) || !s.KeyOrdered() || js.cc[0].MaxAckPending != 1 || js.cc[0].Durable == js.cc[1].Durable {
+			t.Fatal(js.cc, all)
+		}
+		msg := makeMsg()
+		js.consumers[1].batch = []*batch{incoming(msg)}
+		d := fetch(t, s, 2)[0]
+		if d.Message().Topic != "orders.kind" {
+			t.Fatal(d.Message())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if msg.progress == 0 {
+			t.Fatal("progress not renewed")
+		}
+		timeout, stop := context.WithTimeout(t.Context(), scanInterval*2)
+		defer stop()
+		_, err = s.Fetch(timeout, 2)
+		requireError(t, err, context.DeadlineExceeded)
+		requireOK(t, d.Ack(t.Context()))
+		m2 := makeMsg()
+		js.consumers[0].batch = []*batch{incoming(m2)}
+		_ = fetch(t, s, 1)
+		requireOK(t, b.Close())
+		if m2.nak != 1 {
+			t.Fatal("outstanding message not returned")
+		}
+		if !slices.ContainsFunc(js.cc, func(c jetstream.ConsumerConfig) bool { return c.FilterSubject == "orders.kind.0" }) {
+			t.Fatal(js.cc)
+		}
+	})
+}
+
+func TestInitializationErrors(t *testing.T) {
+	js, cfg := fixture()
+	if _, err := NewBroker(Config{}); err == nil {
+		t.Fatal("empty config")
+	}
+	if _, err := NewSource(Config{}); err == nil {
+		t.Fatal("empty config")
+	}
+	b := brokerFor(t, cfg)
+	if _, err := b.Subscribe("", ""); err == nil {
+		t.Fatal("missing topic/group")
+	}
+	_, err := b.Subscribe("unknown", "a")
+	requireError(t, err, dove.ErrUnsupported)
+	cfg.Partitions = 1
+	for _, key := range []string{"stream", "createKV", "consumer"} {
+		js.failures[key] = fail
+		_, err := NewSource(cfg)
+		requireError(t, err, fail)
+		if key == "stream" {
+			_, err := NewBroker(cfg)
+			requireError(t, err, fail)
+		}
+		delete(js.failures, key)
+	}
+}
+
+func TestRetryAndLeaseErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		s := sourceFor(t, cfg)
+		defer s.Close()
+		c := js.consumers[0]
+		m := makeMsg()
+		errMsg := makeMsg()
+		errMsg.failures["metadata"] = fail
+		c.batch = []*batch{incoming(m, errMsg)}
+		_, err := s.Fetch(t.Context(), 2)
+		requireError(t, err, fail)
+		if m.nak != 1 || errMsg.nak != 1 {
+			t.Fatal("partial batch lost")
+		}
+		c.batch = []*batch{incoming(m)}
+		d := fetch(t, s, 1)[0]
+		m.failures["ack"] = fail
+		requireError(t, d.Ack(t.Context()), fail)
+		delete(m.failures, "ack")
+		js.failures["createKV"] = fail
+		requireError(t, d.(dove.RejectableDelivery).Reject(t.Context(), 0), fail)
+		delete(js.failures, "createKV")
+		kv, err := s.metadata(t.Context(), true)
+		requireOK(t, err)
+		k := kv.(*fakeKV)
+		k.failures["put"] = fail
+		requireError(t, d.(dove.RejectableDelivery).Reject(t.Context(), 0), fail)
+		delete(k.failures, "put")
+		m.failures["nak"] = fail
+		requireError(t, d.(dove.RejectableDelivery).Reject(t.Context(), 0), fail)
+		delete(m.failures, "nak")
+		requireOK(t, d.Ack(t.Context()))
+		if len(k.data) != 0 {
+			t.Fatal("left a failed Reject's metadata")
+		}
+		m.meta.NumDelivered = 2
+		for _, reason := range []string{"openKV", "get", "invalid", "missing"} {
+			s.meta = nil
+			delete(k.failures, "get")
+			clear(k.data)
+			if reason == "openKV" {
+				js.failures["openKV"] = fail
+			} else if reason == "get" {
+				k.failures["get"] = fail
+			} else if reason == "invalid" {
+				k.data[d.(*delivery).metaKey] = []byte("broken")
+			}
+			c.batch = []*batch{incoming(m)}
+			ds, err := s.Fetch(t.Context(), 1)
+			if reason == "missing" {
+				requireOK(t, err)
+				requireOK(t, ds[0].Ack(t.Context()))
+			} else if err == nil {
+				t.Fatal(reason)
+			}
+			delete(js.failures, "openKV")
+		}
+		cfg.Partitions = 2
+		cfg.AckWait = time.Second
+		b := brokerFor(t, cfg)
+		src, err := b.Subscribe("orders.a", "g")
+		requireOK(t, err)
+		ps := src.(*Source)
+		k = ps.leases.(*fakeKV)
+		k.failures["create"] = fail
+		_, err = ps.Fetch(t.Context(), 1)
+		requireError(t, err, fail)
+		delete(k.failures, "create")
+		first := makeMsg()
+		js.consumers[2].batch = []*batch{incoming(first)}
+		js.consumers[1].err = fail
+		_, err = ps.Fetch(t.Context(), 2)
+		requireError(t, err, fail)
+		if first.nak != 1 {
+			t.Fatal(first.nak)
+		}
+		js.consumers[1].err = nil
+		js.consumers[2].batch = []*batch{incoming(first)}
+		h := fetch(t, ps, 1)[0]
+		k.mu.Lock()
+		k.failures["update"] = fail
+		k.mu.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		_, err = ps.Fetch(t.Context(), 1)
+		requireError(t, err, fail)
+		requireError(t, h.Ack(t.Context()), fail)
+		requireError(t, b.Close(), fail)
+	})
+}
+
+func TestLostPartitionCancelsHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		cfg.Partitions, cfg.AckWait = 1, 3*time.Second
+		s := sourceFor(t, cfg)
+		defer s.Close()
+		m := makeMsg()
+		js.consumers[0].batch = []*batch{incoming(m)}
+		entered := make(chan struct{})
+		stopped := make(chan error, 1)
+		c := dove.NewConsumer(s, func(ctx context.Context, _ dove.Message) error {
+			close(entered)
+			<-ctx.Done()
+			stopped <- ctx.Err()
+			return ctx.Err()
+		}, dove.ConsumerConfig{HandlerTimeout: time.Hour, Ordering: dove.OrderByKey})
+		requireOK(t, c.Start(t.Context()))
+		<-entered
+		k := s.leases.(*fakeKV)
+		k.mu.Lock()
+		k.failures["update"] = fail
+		k.mu.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case err := <-stopped:
+			requireError(t, err, context.Canceled)
+		default:
+			t.Fatal("lease loss left handler running")
+		}
+		requireError(t, c.Wait(), fail)
+		if m.ack != 0 || m.nak != 0 || len(s.active) != 0 {
+			t.Fatalf("stale receipt retained or settled: active %d ack %d nack %d", len(s.active), m.ack, m.nak)
+		}
+	})
+}
+
+func TestConcurrentFetchDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, cfg := fixture()
+		s := sourceFor(t, cfg)
+		original := make(chan error, 1)
+		go func() { _, err := s.Fetch(t.Context(), 1); original <- err }()
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := s.Fetch(ctx, 1)
+		requireError(t, err, context.DeadlineExceeded)
+		requireOK(t, s.Close())
+		requireError(t, <-original, io.ErrClosedPipe)
+	})
+}
