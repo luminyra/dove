@@ -1,0 +1,327 @@
+//go:build integration
+
+package nats_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/luminyra/dove"
+	"github.com/luminyra/dove/dovetest"
+	"github.com/luminyra/dove/nats"
+	natsgo "github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+func TestIntegrationNATSRedeliveryAndDeadLetter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	js, err := jetstream.New(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer js.DeleteStream(context.Background(), "ORDERS")
+	p := nats.NewPublisher(js)
+	cfg := nats.Config{JS: js, Stream: "ORDERS", Topic: "orders.created", Group: "payments"}
+	s, err := nats.NewSource(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := p.Publish(ctx, dove.Message{Topic: cfg.Topic, Key: "o7", Payload: []byte("charge")}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := d[0].Message().ID
+	if id == "" || d[0].Attempt() != 1 {
+		t.Fatal(d[0].Message())
+	}
+	if err := d[0].Nack(ctx, 10*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	d, err = s.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d[0].Message().ID != id || d[0].Message().Key != "o7" || d[0].Attempt() != 2 {
+		t.Fatal(d[0].Message())
+	}
+	if err := d[0].Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(ctx, dove.Message{Topic: cfg.Topic, ID: "declined"}); err != nil {
+		t.Fatal(err)
+	}
+	c := dove.NewConsumer(s, func(context.Context, dove.Message) error { return dove.Permanent(errors.New("declined")) }, dove.ConsumerConfig{DeadLetter: p})
+	if err := c.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cfg.Topic += ".dlq"
+	cfg.Group = "audit"
+	audit, err := nats.NewSource(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer audit.Close()
+	dead, err := audit.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := dead[0].Message()
+	if msg.ID != "declined" || msg.Headers["dove-original-topic"] != "orders.created" || msg.Headers["dove-error"] != "declined" {
+		t.Fatal(msg)
+	}
+	if err := dead[0].Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIntegrationNATSContract(t *testing.T) {
+	dovetest.Run(t, dovetest.Features{ConsumerGroups: true, Persistent: true, KeyOrder: true, PublishDedup: true, Delay: true, Atomic: true, Reject: true, Describe: true}, func(t *testing.T) dove.Broker {
+		cfg := integrationStream(t, "CONTRACT", []string{"orders.>"})
+		b, err := nats.NewBroker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	})
+}
+
+func integrationStream(t *testing.T, name string, subjects []string) nats.Config {
+	t.Helper()
+	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.Close)
+	js, err := jetstream.New(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = js.CreateStream(t.Context(), jetstream.StreamConfig{Name: name, Subjects: subjects, AllowMsgSchedules: true, AllowAtomicPublish: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := js.DeleteStream(context.Background(), name); err != nil {
+			t.Error(err)
+		}
+	})
+	return nats.Config{JS: js, Stream: name, Partitions: 2}
+}
+
+func TestIntegrationNATSPartitionHandoff(t *testing.T) {
+	cfg := integrationStream(t, "HANDOFF", []string{"handoff.>"})
+	b1, err := nats.NewBroker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := nats.NewBroker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b1.Close(); _ = b2.Close() })
+	topic := "handoff.ordered"
+	open := func(b dove.Broker, g string) dove.Source {
+		s, err := b.Subscribe(topic, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s1, s2, independent := open(b1, "pay"), open(b2, "pay"), open(b2, "audit")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fetch := func(s dove.Source) dove.Delivery {
+		ds, err := s.Fetch(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ds[0]
+	}
+	for _, id := range []string{"first", "second"} {
+		if err := b1.Publish(ctx, dove.Message{Topic: topic, Key: "shared", ID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := fetch(s1)
+	if held.Message().ID != "first" {
+		t.Fatal(held.Message())
+	}
+	expired, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	if ds, err := s2.Fetch(expired, 1); !errors.Is(err, context.DeadlineExceeded) || len(ds) != 0 {
+		t.Fatalf("replica acquired occupied partition: %v %v", ds, err)
+	}
+	stop()
+	if err := held.(dove.RejectableDelivery).Reject(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	retry := fetch(s2)
+	if retry.Message().ID != "first" || retry.(dove.RejectableDelivery).Rejected() != 1 || len(retry.Message().Headers) != 0 || retry.Attempt() != 2 {
+		t.Fatal(retry.Message(), retry.Attempt())
+	}
+	if err := retry.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	next := fetch(s2)
+	if next.Message().ID != "second" {
+		t.Fatal(next.Message())
+	}
+	if err := next.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	own := fetch(independent)
+	if own.(dove.RejectableDelivery).Rejected() != 0 || len(own.Message().Headers) != 0 || own.Message().ID != "first" {
+		t.Fatal(own.Message())
+	}
+	if err := own.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIntegrationNATSLegacyDurableResume(t *testing.T) {
+	cfg := integrationStream(t, "LEGACY", []string{"legacy.>"})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cfg.Partitions, cfg.Topic, cfg.Group = 0, "legacy.events", "existing"
+	c, err := cfg.JS.CreateOrUpdateConsumer(ctx, cfg.Stream, jetstream.ConsumerConfig{Durable: cfg.Group, FilterSubject: cfg.Topic, AckPolicy: jetstream.AckExplicitPolicy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := nats.NewPublisher(cfg.JS)
+	for _, id := range []string{"past", "new"} {
+		if err := p.Publish(ctx, dove.Message{Topic: cfg.Topic, ID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := c.Next(jetstream.FetchContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.DoubleAck(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s, err := nats.NewSource(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ds, err := s.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ds[0].Message().ID != "new" {
+		t.Fatal("existing durable restarted", ds[0].Message())
+	}
+	if err := ds[0].Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIntegrationNATSReplicaDisconnect(t *testing.T) {
+	cfg := integrationStream(t, "DISCONNECT", []string{"disconnect.>"})
+	cfg.Partitions, cfg.AckWait = 1, time.Second
+	b, err := nats.NewBroker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	consumer, err := b.Subscribe("disconnect.jobs", "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	crashed, err := natsgo.Connect(os.Getenv("NATS_URL"), natsgo.NoReconnect())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crashed.Close()
+	cfg.JS, err = jetstream.New(crashed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := nats.NewBroker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	oldSource, err := old.Subscribe("disconnect.jobs", "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+	defer cancel()
+	if err := b.Publish(ctx, dove.Message{Topic: "disconnect.jobs", ID: "recover", Key: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := oldSource.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crashed.Close()
+	resumed, err := consumer.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed[0].Message().ID != "recover" || resumed[0].Attempt() <= ds[0].Attempt() {
+		t.Fatal(resumed)
+	}
+	if err := resumed[0].Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds[0].Ack(ctx); err == nil {
+		t.Fatal("stale lease acknowledged a recovered message")
+	}
+}
+
+func TestIntegrationNATSAtomicFailureLeavesStreamIntact(t *testing.T) {
+	cfg := integrationStream(t, "BATCH", []string{"batch.>"})
+	b, err := nats.NewBroker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	p := b.(dove.AtomicPublisher)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	duplicate := dove.Message{Topic: "batch.created", ID: "same"}
+	if err := b.Publish(ctx, duplicate); err != nil {
+		t.Fatal(err)
+	}
+	err = p.PublishAtomic(ctx, dove.Message{Topic: "batch.created", ID: "new"}, duplicate)
+	var api *jetstream.APIError
+	if !errors.As(err, &api) || api.ErrorCode != 10201 {
+		t.Fatalf("duplicate batch returned %v", err)
+	}
+	if err := p.PublishAtomic(ctx, dove.Message{Topic: "batch.created", ID: "new"}, dove.Message{Topic: "outside.stream", ID: "foreign"}); !errors.Is(err, dove.ErrUnsupported) {
+		t.Fatalf("cross-stream batch returned %v", err)
+	}
+	stream, err := cfg.JS.Stream(ctx, cfg.Stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := stream.CachedInfo().State.Msgs; count != 1 {
+		t.Fatalf("failed batches changed stream size to %d", count)
+	}
+}

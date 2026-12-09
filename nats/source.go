@@ -1,0 +1,539 @@
+package nats
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/luminyra/dove"
+	"github.com/luminyra/dove/internal/envelope"
+	"github.com/luminyra/dove/internal/ownership"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+const leaseTTL = 30 * time.Second
+const scanInterval = 50 * time.Millisecond
+
+// Source pulls messages from durable JetStream consumers. Close releases its
+// local receipts and partition claims while retaining server-side offsets.
+type Source struct {
+	cfg          Config
+	consumers    []jetstream.Consumer
+	meta, leases jetstream.KeyValue
+	metaMu       sync.Mutex
+	replicas     int
+	owner        string
+	ctx          context.Context
+	stop         context.CancelCauseFunc
+	done         chan struct{}
+	pull         chan struct{}
+	next         int
+	mu           sync.Mutex
+	active       map[*delivery]struct{}
+	close        func() error
+	onClose      func()
+}
+
+// NewSource opens a subscription using cfg.Topic and cfg.Group.
+func NewSource(cfg Config) (*Source, error) {
+	return newSource(cfg, nil, true)
+}
+
+func newSource(cfg Config, stream *jetstream.StreamConfig, legacy bool) (*Source, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	if cfg.Topic == "" || cfg.Group == "" {
+		return nil, errors.New("dove/nats: topic and group are required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout)
+	defer cancel()
+	s := &Source{cfg: cfg, pull: make(chan struct{}, 1), done: make(chan struct{}), active: make(map[*delivery]struct{})}
+	if stream == nil && cfg.Partitions > 0 {
+		info, err := cfg.JS.Stream(ctx, cfg.Stream)
+		if err != nil {
+			return nil, err
+		}
+		stream = &info.CachedInfo().Config
+	}
+	if stream != nil {
+		s.replicas = stream.Replicas
+	}
+	if cfg.Partitions > 0 {
+		var err error
+		s.leases, err = cfg.JS.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "DOVE_LEASE_" + token(cfg.Stream)[:16], TTL: leaseTTL, Replicas: s.replicas})
+		if err != nil {
+			return nil, err
+		}
+		s.owner, _ = envelope.Stamp("", time.Time{})
+	}
+	for i := range max(1, cfg.Partitions) {
+		subject := cfg.Topic
+		if cfg.Partitions > 0 {
+			subject += "." + strconv.Itoa(i)
+		}
+		if stream != nil && !containsSubject(stream, subject) {
+			return nil, unavailable("stream")
+		}
+		cc := jetstream.ConsumerConfig{Durable: "dove_" + token(cfg.Group, subject), FilterSubject: subject, AckPolicy: jetstream.AckExplicitPolicy, AckWait: cfg.AckWait}
+		if cfg.Partitions > 0 {
+			cc.MaxAckPending = 1
+		} else if legacy {
+			cc.Durable = cfg.Group
+		}
+		c, err := cfg.JS.CreateOrUpdateConsumer(ctx, cfg.Stream, cc)
+		if err != nil {
+			return nil, err
+		}
+		s.consumers = append(s.consumers, c)
+	}
+	s.ctx, s.stop = context.WithCancelCause(context.Background())
+	s.close = sync.OnceValue(s.shutdown)
+	go s.maintain()
+	return s, nil
+}
+
+// KeyOrdered reports whether KV partition claims serialize deliveries.
+func (s *Source) KeyOrdered() bool { return s.cfg.Partitions > 0 }
+
+// Describe identifies the logical JetStream subject and its consumer group.
+func (s *Source) Describe() dove.SourceInfo {
+	return dove.SourceInfo{System: "nats", Topic: s.cfg.Topic, Group: s.cfg.Group}
+}
+
+// As returns the native consumer on a single-subject subscription or the list
+// of native consumers for all partitions.
+func (s *Source) As(target any) bool {
+	switch p := target.(type) {
+	case *jetstream.Consumer:
+		if p != nil && len(s.consumers) == 1 {
+			*p = s.consumers[0]
+			return true
+		}
+	case *[]jetstream.Consumer:
+		if p != nil {
+			*p = slices.Clone(s.consumers)
+			return true
+		}
+	}
+	return false
+}
+
+// Fetch waits for one or more deliveries, returning at most max.
+func (s *Source) Fetch(ctx context.Context, max int) ([]dove.Delivery, error) {
+	if max <= 0 {
+		return nil, errors.New("dove/nats: fetch limit must be positive")
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	interrupt := context.AfterFunc(s.ctx, func() { cancel(context.Cause(s.ctx)) })
+	defer func() { interrupt(); cancel(nil) }()
+	select {
+	case s.pull <- struct{}{}:
+		defer func() { <-s.pull }()
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		if err := context.Cause(s.ctx); err != nil {
+			return nil, err
+		}
+		if s.leases == nil {
+			ds, err := s.pullBatch(ctx, 0, max, false)
+			if err != nil || len(ds) > 0 {
+				return ds, err
+			}
+			ds, err = s.pullBatch(ctx, 0, 1, true)
+			if err != nil || len(ds) > 0 {
+				return ds, err
+			}
+			continue
+		}
+		var result []dove.Delivery
+		for range s.consumers {
+			i := s.next
+			s.next = (i + 1) % len(s.consumers)
+			ds, err := s.pullBatch(ctx, i, 1, false)
+			if err != nil {
+				for _, d := range result {
+					_ = d.Nack(context.WithoutCancel(ctx), 0)
+				}
+				return nil, err
+			}
+			result = append(result, ds...)
+			if len(result) == max {
+				break
+			}
+		}
+		if len(result) > 0 {
+			return result, nil
+		}
+		timer := time.NewTimer(scanInterval)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+	}
+}
+
+func (s *Source) pullBatch(ctx context.Context, part, limit int, wait bool) ([]dove.Delivery, error) {
+	var rev uint64
+	var err error
+	lease := token(s.cfg.Group, s.cfg.Topic, strconv.Itoa(part))
+	if s.leases != nil {
+		rev, err = s.leases.Create(ctx, lease, []byte(s.owner))
+		if errors.Is(err, jetstream.ErrKeyExists) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	var batch jetstream.MessageBatch
+	if wait {
+		batch, err = s.consumers[part].Fetch(limit, jetstream.FetchContext(ctx))
+	} else {
+		batch, err = s.consumers[part].FetchNoWait(limit)
+	}
+	var ds []dove.Delivery
+	if err == nil {
+		ds, err = s.receive(ctx, batch, lease, rev)
+	}
+	if len(ds) == 0 && rev != 0 {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.Timeout)
+		releaseErr := s.leases.Delete(releaseCtx, lease, jetstream.LastRevision(rev))
+		cancel()
+		err = errors.Join(err, releaseErr)
+	}
+	if errors.Is(err, jetstream.ErrNoHeartbeat) {
+		return nil, nil
+	}
+	return ds, err
+}
+
+func (s *Source) receive(ctx context.Context, batch jetstream.MessageBatch, lease string, rev uint64) ([]dove.Delivery, error) {
+	var result []dove.Delivery
+	// MaxAckPending=1 ensures a leased pull returns at most one receipt.
+	for {
+		select {
+		case <-ctx.Done():
+			for _, d := range result {
+				_ = d.Nack(context.WithoutCancel(ctx), 0)
+			}
+			return nil, context.Cause(ctx)
+		case msg, ok := <-batch.Messages():
+			if !ok {
+				if len(result) > 0 {
+					return result, nil
+				}
+				return nil, batch.Error()
+			}
+			d, err := s.delivery(ctx, msg, lease, rev)
+			if err != nil {
+				_ = msg.Nak()
+				for _, item := range result {
+					_ = item.Nack(ctx, 0)
+				}
+				return nil, err
+			}
+			result = append(result, d)
+			// A partition claim belongs to this receipt until settlement.
+			if rev != 0 {
+				return result, nil
+			}
+		}
+	}
+}
+
+// The durable group metadata retains its original on-disk representation.
+type retryMetadata struct {
+	Rejected int `json:"dove-rejected,string"`
+}
+
+type delivery struct {
+	src      *Source
+	raw      jetstream.Msg
+	info     *jetstream.MsgMetadata
+	metaKey  string
+	meta     retryMetadata
+	stored   bool
+	lease    string
+	revision uint64
+}
+
+func (s *Source) delivery(ctx context.Context, msg jetstream.Msg, lease string, rev uint64) (*delivery, error) {
+	info, err := msg.Metadata()
+	if err != nil {
+		return nil, err
+	}
+	d := &delivery{src: s, raw: msg, info: info, lease: lease, revision: rev, metaKey: token(s.cfg.Group, s.cfg.Topic, strconv.FormatUint(info.Sequence.Stream, 10), info.Timestamp.UTC().Format(time.RFC3339Nano))}
+	if info.NumDelivered > 1 {
+		meta, err := s.metadata(ctx, false)
+		if err != nil {
+			return nil, err
+		}
+		if meta != nil {
+			v, err := meta.Get(ctx, d.metaKey)
+			if err == nil {
+				d.stored = true
+				if err := json.Unmarshal(v.Value(), &d.meta); err != nil {
+					return nil, err
+				}
+			} else if !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrKeyDeleted) {
+				return nil, err
+			}
+		}
+	}
+	s.mu.Lock()
+	s.active[d] = struct{}{}
+	s.mu.Unlock()
+	return d, nil
+}
+
+// Open the metadata bucket on demand. A conventional retry can read from
+// an existing stream without provisioning KV or changing its durable.
+func (s *Source) metadata(ctx context.Context, create bool) (jetstream.KeyValue, error) {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.meta != nil {
+		return s.meta, nil
+	}
+	bucket := "DOVE_META_" + token(s.cfg.Stream)[:16]
+	var kv jetstream.KeyValue
+	var err error
+	if create {
+		kv, err = s.cfg.JS.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: bucket, Replicas: s.replicas})
+	} else {
+		kv, err = s.cfg.JS.KeyValue(ctx, bucket)
+		if errors.Is(err, jetstream.ErrBucketNotFound) {
+			return nil, nil
+		}
+	}
+	if err == nil {
+		s.meta = kv
+	}
+	return kv, err
+}
+
+// Message returns a snapshot of the event and its application headers.
+func (d *delivery) Message() dove.Message {
+	h := d.raw.Headers()
+	tm, err := time.Parse(time.RFC3339Nano, h.Get("Dove-Time"))
+	if err != nil {
+		tm = d.info.Timestamp
+	}
+	due, _ := time.Parse(time.RFC3339Nano, h.Get("Dove-Deliver-At"))
+	topic := h.Get("Dove-Topic")
+	if topic == "" {
+		topic = d.raw.Subject()
+		if d.src.cfg.Partitions > 0 {
+			topic = d.src.cfg.Topic
+		}
+	}
+	m := dove.Message{ID: h.Get("Dove-Id"), Key: h.Get("Dove-Key"), Topic: topic, Time: tm, DeliverAt: due, Payload: slices.Clone(d.raw.Data()), Headers: make(map[string]string)}
+	if m.ID == "" {
+		m.ID = token(d.info.Stream, strconv.FormatUint(d.info.Sequence.Stream, 10))
+	}
+	for k := range h {
+		if !protocolHeader(k) {
+			m.Headers[k] = h.Get(k)
+		}
+	}
+	return m
+}
+
+// Attempt is the delivery count for this consumer group.
+func (d *delivery) Attempt() int { return int(d.info.NumDelivered) }
+
+// Rejected reports protective rejections for this durable group before this delivery.
+func (d *delivery) Rejected() int { return d.meta.Rejected }
+
+// OwnershipClaim binds processing on partitioned subscriptions to the source lease.
+func (d *delivery) OwnershipClaim() ownership.Claim {
+	if d.src.cfg.Partitions > 0 {
+		return ownership.Claim{Context: d.src.ctx, Abandon: d.abandon}
+	}
+	return ownership.Claim{}
+}
+
+// As exposes the native JetStream message.
+func (d *delivery) As(target any) bool {
+	p, ok := target.(*jetstream.Msg)
+	if !ok || p == nil {
+		return false
+	}
+	*p = d.raw
+	return true
+}
+
+// abandon drops only local state. After revocation the new owner controls
+// the durable and its KV claim.
+func (d *delivery) abandon(context.Context) error {
+	s := d.src
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A voluntary Close owns the negative acknowledgement and lease release.
+	if !errors.Is(context.Cause(s.ctx), io.ErrClosedPipe) {
+		delete(s.active, d)
+	}
+	return nil
+}
+
+type settlement int
+
+const (
+	acknowledge settlement = iota
+	retry
+	reject
+)
+
+// Ack confirms successful handling and releases the partition lease.
+func (d *delivery) Ack(ctx context.Context) error { return d.settle(ctx, acknowledge, 0) }
+
+// Nack requests redelivery after delay.
+func (d *delivery) Nack(ctx context.Context, delay time.Duration) error {
+	return d.settle(ctx, retry, delay)
+}
+
+// Reject persists a protective rejection for this group before requesting redelivery.
+func (d *delivery) Reject(ctx context.Context, delay time.Duration) error {
+	return d.settle(ctx, reject, delay)
+}
+
+func (d *delivery) settle(ctx context.Context, op settlement, delay time.Duration) error {
+	s := d.src
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := context.Cause(s.ctx); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		return err
+	}
+	if _, ok := s.active[d]; !ok {
+		return errors.New("dove/nats: delivery no longer active")
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
+	defer cancel()
+	if err := d.renewLease(ctx); err != nil {
+		s.stop(err)
+		return err
+	}
+	if op == acknowledge {
+		if err := d.raw.DoubleAck(ctx); err != nil {
+			return err
+		}
+	} else {
+		if op == reject {
+			data, _ := json.Marshal(retryMetadata{Rejected: d.meta.Rejected + 1})
+			meta, err := s.metadata(ctx, true)
+			if err != nil {
+				return err
+			}
+			if _, err := meta.Put(ctx, d.metaKey, data); err != nil {
+				return err
+			}
+			d.stored = true
+		}
+		if err := d.raw.NakWithDelay(delay); err != nil {
+			return err
+		}
+	}
+	delete(s.active, d)
+	var err error
+	if op == acknowledge && d.stored {
+		err = s.meta.Purge(ctx, d.metaKey)
+	}
+	if d.revision != 0 {
+		err = errors.Join(err, s.leases.Delete(ctx, d.lease, jetstream.LastRevision(d.revision)))
+	}
+	return err
+}
+
+func (s *Source) maintain() {
+	defer close(s.done)
+	interval := leaseTTL / 3
+	if s.cfg.AckWait > 0 {
+		interval = min(interval, max(time.Nanosecond, s.cfg.AckWait/3))
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-t.C:
+			if err := s.renew(); err != nil {
+				s.stop(err)
+				return
+			}
+		}
+	}
+}
+
+func (s *Source) renew() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for d := range s.active {
+		ctx, cancel := context.WithTimeout(s.ctx, s.cfg.Timeout)
+		err := d.renewLease(ctx)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if err := d.raw.InProgress(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// renewLease fences stale acknowledgements after a replica loses its claim.
+// The source mutex serializes revisions with the background heartbeat.
+func (d *delivery) renewLease(ctx context.Context) error {
+	if d.revision == 0 {
+		return nil
+	}
+	rev, err := d.src.leases.Update(ctx, d.lease, []byte(d.src.owner), d.revision)
+	if err != nil {
+		return fmt.Errorf("dove/nats: partition lease lost: %w", err)
+	}
+	d.revision = rev
+	return nil
+}
+
+// Close stops pulls and returns outstanding receipts for redelivery.
+func (s *Source) Close() error { return s.close() }
+
+func (s *Source) shutdown() error {
+	s.stop(io.ErrClosedPipe)
+	<-s.done
+	s.pull <- struct{}{}
+	defer func() { <-s.pull }()
+	s.mu.Lock()
+	active := slices.Collect(maps.Keys(s.active))
+	s.mu.Unlock()
+	var failures []error
+	for _, d := range active {
+		if err := d.Nack(context.Background(), 0); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	s.mu.Lock()
+	clear(s.active)
+	s.mu.Unlock()
+	if s.onClose != nil {
+		s.onClose()
+	}
+	return errors.Join(failures...)
+}
