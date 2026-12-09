@@ -272,7 +272,7 @@ func TestRoundTripAndSettlements(t *testing.T) {
 			t.Fatal("native handles")
 		}
 		got := d.Message()
-		if got.Topic != m.Topic || got.ID == "" || got.Key != m.Key || string(got.Payload) != "paid" || !maps.Equal(got.Headers, m.Headers) || got.Time.IsZero() || got.DeliverAt != m.DeliverAt || d.Attempt() != 3 {
+		if got.Topic != m.Topic || got.ID == "" || got.Key != m.Key || string(got.Payload) != "paid" || !maps.Equal(got.Headers, m.Headers) || got.Time.IsZero() || !got.DeliverAt.Equal(m.DeliverAt) || d.Attempt() != 3 {
 			t.Fatal(got)
 		}
 		raw.raw.Header.Del("Dove-Time")
