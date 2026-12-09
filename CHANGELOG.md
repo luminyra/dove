@@ -2,11 +2,9 @@
 
 ## [Unreleased]
 
-Planned module version: v0.1.0.
+## [0.1.0] - 2026-12-09
 
-### Changed
-
-- The NATS broker prepares publish batches with `coll.TryMap` and returns the first message preparation error.
+Released as `v0.1.0`. The nats and outbox modules follow as `nats/v0.1.0` and `outbox/v0.1.0`.
 
 ### Added
 
