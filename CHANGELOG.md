@@ -4,7 +4,7 @@
 
 ## [0.1.0] - 2026-12-09
 
-Released as `v0.1.0` and `nats/v0.1.0`. The outbox module follows as `outbox/v0.1.0`.
+Released as `v0.1.0`, `nats/v0.1.0` and `outbox/v0.1.0`.
 
 ### Added
 
