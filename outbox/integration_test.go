@@ -186,6 +186,18 @@ func TestIntegrationRelaysAndDedup(t *testing.T) {
 				})
 			}
 			wg.Wait()
+			// Cleanup deletes expired rows in batches, with the DELETE form
+			// of each dialect, and keeps dead letters.
+			defer func(n int) { cleanupBatch = n }(cleanupBatch)
+			cleanupBatch = 2
+			execRelaySQL(t, o, "UPDATE dove_outbox SET sent=1 WHERE sent IS NOT NULL")
+			if err := o.Relay(p, RelayConfig{}).cleanup(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var forwarded int
+			if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dove_outbox WHERE sent IS NOT NULL").Scan(&forwarded); err != nil || forwarded != 0 {
+				t.Fatal(forwarded, err)
+			}
 			for _, key := range []string{"x", "y"} {
 				s := DedupStore(o)
 				count := 0

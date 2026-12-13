@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/luminyra/coll"
@@ -122,9 +123,25 @@ func (o *Outbox) Relay(pub dove.Publisher, cfg RelayConfig) *Relay {
 	r.scheduler.Logger = cfg.Logger
 	r.scheduler.Add(
 		tick.Job{Name: "outbox.relay", Schedule: tick.Every(cfg.Interval), Overlap: tick.Skip, Run: r.poll},
-		tick.Job{Name: "outbox.cleanup", Schedule: tick.Every(time.Hour), Overlap: tick.Skip, Run: r.cleanup},
+		// Clean up once at startup too, so that a relay that never lives
+		// through a full hour still removes expired rows.
+		tick.Job{Name: "outbox.cleanup", Schedule: &atStart{next: tick.Every(time.Hour)}, Overlap: tick.Skip, Run: r.cleanup},
 	)
 	return r
+}
+
+// atStart runs a schedule's job right after the scheduler starts, then
+// follows next.
+type atStart struct {
+	started atomic.Bool
+	next    tick.Schedule
+}
+
+func (s *atStart) Next(after time.Time) time.Time {
+	if s.started.CompareAndSwap(false, true) {
+		return after.Add(time.Nanosecond)
+	}
+	return s.next.Next(after)
 }
 
 // Start schedules forwarding and cleanup.
@@ -492,18 +509,53 @@ func readRecords(rows *sql.Rows) ([]record, error) {
 func (r *Relay) cleanup(ctx context.Context) error {
 	now := time.Now().UTC()
 	if r.cfg.Claimer != nil {
-		// Every starts relative to the local scheduler's start. Give replicas
-		// with different phases the same key and deadline for this UTC hour.
-		hour := now.Truncate(time.Hour)
+		// Every(time.Hour) fires on the UTC hour on every replica. Name the
+		// claim after the scheduled hour rather than the clock, which may
+		// read just before the hour after a small adjustment.
+		hour := scheduled(ctx, now).Truncate(time.Hour)
 		won, err := r.cfg.Claimer.Claim(ctx, "outbox.cleanup@"+hour.Format(time.RFC3339), hour.Add(time.Hour))
 		if err != nil || !won {
 			return err
 		}
 	}
 	o := r.box
-	if _, err := o.db.ExecContext(ctx, o.bind("DELETE FROM "+o.table+" WHERE sent<=?"), now.Add(-r.cfg.Retention).UnixNano()); err != nil {
+	// Dead letters kept in the table have no sent time and stay.
+	if err := o.deleteBatches(ctx, o.table, "seq", "sent", now.Add(-r.cfg.Retention).UnixNano()); err != nil {
 		return err
 	}
-	_, err := o.db.ExecContext(ctx, o.bind("DELETE FROM "+o.table+"_dedup WHERE expires<=?"), now.UnixNano())
-	return err
+	return o.deleteBatches(ctx, o.table+"_dedup", "claim_key", "expires", now.UnixNano())
+}
+
+// cleanupBatch bounds the rows that one cleanup statement deletes, so that
+// each statement holds its locks briefly.
+var cleanupBatch = 1000
+
+// deleteBatches deletes the rows of table whose column is at most limit, a
+// bounded number per statement in the order of the primary key, until none
+// is left. MySQL limits a DELETE directly; PostgreSQL and SQLite, which lack
+// DELETE ... LIMIT, select the keys of each batch in a subquery.
+func (o *Outbox) deleteBatches(ctx context.Context, table, key, column string, limit int64) error {
+	query := "DELETE FROM " + table + " WHERE " + column + "<=? ORDER BY " + key + " LIMIT ?"
+	if o.dialect != MySQL {
+		query = "DELETE FROM " + table + " WHERE " + key + " IN (SELECT " + key + " FROM " + table + " WHERE " + column + "<=? ORDER BY " + key + " LIMIT ?)"
+	}
+	for {
+		result, err := o.db.ExecContext(ctx, o.bind(query), limit, cleanupBatch)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n < int64(cleanupBatch) {
+			return err
+		}
+	}
+}
+
+// scheduled returns the instant a scheduled run was due, or now outside one.
+func scheduled(ctx context.Context, now time.Time) time.Time {
+	for _, a := range tick.LogAttrs(ctx) {
+		if a.Key == "scheduled" {
+			return a.Value.Time().UTC()
+		}
+	}
+	return now
 }

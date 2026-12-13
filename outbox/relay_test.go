@@ -605,6 +605,36 @@ func TestPublishLocksLanesInOrder(t *testing.T) {
 	}
 }
 
+// Cleanup deletes expired rows in bounded batches, and runs once when the
+// relay starts.
+func TestCleanupBatchesAndRunsAtStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		o := openOutbox(t)
+		defer func(n int) { cleanupBatch = n }(cleanupBatch)
+		cleanupBatch = 2
+		for i := range 5 {
+			stageForRelay(t, o, dove.Message{Topic: "orders", ID: fmt.Sprint(i)})
+			execRelaySQL(t, o, "INSERT INTO dove_outbox_dedup VALUES (?,'worker',1,1)", fmt.Sprint(i))
+		}
+		stageForRelay(t, o, dove.Message{Topic: "orders", ID: "recent"})
+		execRelaySQL(t, o, "UPDATE dove_outbox SET sent=1 WHERE seq<=5")
+		execRelaySQL(t, o, "UPDATE dove_outbox SET sent=? WHERE seq=6", time.Now().UnixNano())
+		r := o.Relay(dove.NewMemory(), RelayConfig{Interval: 24 * time.Hour})
+		if err := r.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var rows, claims int
+		if err := o.db.QueryRow("SELECT (SELECT COUNT(*) FROM dove_outbox), (SELECT COUNT(*) FROM dove_outbox_dedup)").Scan(&rows, &claims); err != nil || rows != 1 || claims != 0 {
+			t.Fatal(rows, claims, err)
+		}
+	})
+}
+
 // The Schema method names every table and index after the outbox's own
 // prefix, one statement at a time.
 func TestSchemaForTable(t *testing.T) {

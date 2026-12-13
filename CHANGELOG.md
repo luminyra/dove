@@ -50,7 +50,7 @@
 - A protective rejection waits `Backoff` of the delivery's rejections, at most 30 seconds, and a failure `Backoff` of its failures, without the rejections. Before, both used the attempt number, so after a long-open circuit a message could wait hours. `Start` checks `Backoff` with `resil.Retry.Validate`.
 - `ErrInFlight` and `ErrUnsupported` are sentinels without the stack and time of package initialization; errors that wrap them record where they were returned. This needs errs with `errs.Sentinel`.
 - Partitioned NATS sources poll idle partitions less often, doubling the wait up to one second, instead of claiming, pulling and releasing every partition every 50 milliseconds.
-- The outbox relay validates `Retry` and keeps its five-minute default limit between failed polls whatever `resil.Retry` defaults to. Rows are stored with explicit field names, unchanged on disk, so that a change to `dove.Message` cannot change their meaning.
+- The outbox relay validates `Retry`, keeps its five-minute default limit between failed polls whatever `resil.Retry` defaults to, cleans up once at startup as well as hourly, and deletes expired rows in batches of 1000. Rows are stored with explicit field names, unchanged on disk, so that a change to `dove.Message` cannot change their meaning.
 
 ### Deprecated
 
@@ -59,6 +59,7 @@
 ### Fixed
 
 - The outbox relay marks the messages it published even when another key in the same lane fails, instead of rolling the whole batch back and publishing them again on every poll. A failing key holds back only its own later messages, and the keys of a lane are published in the order of their first messages rather than at random.
+- The hourly outbox cleanup names its claim after the scheduled hour rather than the clock, which may read just before the hour now that `tick.Every` fires on the hour on every replica. The first cleanup runs at the next full hour.
 - `Dedup` releases or completes its lease even after the handler's context has ended, using the context's values and at most five seconds, so a handler timeout no longer leaves the lease behind. `ErrInFlight` is now a protective rejection like `resil.ErrRejected`: it is redelivered after the backoff, capped at 30 seconds, without counting toward `MaxAttempts`. Before, one timeout under `Dedup` sent the message to the dead-letter topic, or dropped it, without running the handler again.
 - A failed `Ack`, `Nack` or `Reject` is logged and no longer stops the consumer or cancels its other handlers. A failed `Fetch` is retried after `Backoff`, capped at 30 seconds; the consumer stops only when the source is closed (`io.ErrClosedPipe`), reports `ErrUnsupported`, or marks the error with `Permanent`. The same applies to batch consumers.
 - The outbox relay tries a failed settlement twice more, each time within its own five seconds, before leaving the lane to its lease. Before, one database hiccup held the lane for the whole lease, after which the published rows went out again.
