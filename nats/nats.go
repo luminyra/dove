@@ -51,6 +51,13 @@ type Config struct {
 	AckWait time.Duration `json:"ack_wait" env:"NATS_ACK_WAIT"`
 	// Partitions routes keys across this many numbered subjects. Zero uses the original subject.
 	Partitions int `json:"partitions" env:"NATS_PARTITIONS"`
+	// Consumer, when set, adjusts the configuration of each durable consumer
+	// that NewSubscription, NewSource or Subscribe creates or updates, such as DeliverPolicy,
+	// so that a new group starts with new messages rather than the whole
+	// stream, or fields that operators tune. Durable, FilterSubject,
+	// FilterSubjects, AckPolicy, AckWait and, with partitions, MaxAckPending
+	// are set after it.
+	Consumer func(*jetstream.ConsumerConfig) `json:"-"`
 }
 
 // Subscription selects what one source consumes: a topic, as its durable
@@ -177,10 +184,23 @@ func (b *broker) Close() error {
 }
 
 // Publisher sends messages using the application's JetStream connection.
-type Publisher struct{ js jetstream.JetStream }
+type Publisher struct {
+	js         jetstream.JetStream
+	partitions int
+}
 
-// NewPublisher creates a publisher without binding it to one stream.
+// NewPublisher creates a publisher without binding it to one stream. It
+// publishes to each message's topic itself; use NewPartitionedPublisher for
+// topics that partitioned sources consume.
 func NewPublisher(js jetstream.JetStream) *Publisher { return &Publisher{js: js} }
+
+// NewPartitionedPublisher creates a publisher that routes each message by its
+// key to one of partitions numbered subjects under its topic, as a Broker,
+// or a Source, configured with the same Partitions expects. Messages that a
+// plain Publisher sends to such a topic reach no partitioned source.
+func NewPartitionedPublisher(js jetstream.JetStream, partitions int) *Publisher {
+	return &Publisher{js: js, partitions: partitions}
+}
 
 // System returns "nats", the OpenTelemetry messaging.system of NATS.
 func (p *Publisher) System() string { return "nats" }
@@ -192,6 +212,9 @@ func (b *broker) System() string { return "nats" }
 func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 	if p.js == nil {
 		return errors.New("dove/nats: missing JetStream")
+	}
+	if p.partitions < 0 {
+		return errors.New("dove/nats: negative partition count")
 	}
 	raw := make([]*natsgo.Msg, 0, len(msgs))
 	for _, m := range msgs {
@@ -207,7 +230,7 @@ func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 			}
 			info = &st.CachedInfo().Config
 		}
-		msg, err := wireMessage(m, 0, info)
+		msg, err := wireMessage(m, p.partitions, info)
 		if err != nil {
 			return err
 		}

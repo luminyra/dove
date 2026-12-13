@@ -5,7 +5,9 @@ package nats_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -371,5 +373,45 @@ func TestIntegrationNATSAtomicFailureLeavesStreamIntact(t *testing.T) {
 	}
 	if count := stream.CachedInfo().State.Msgs; count != 1 {
 		t.Fatalf("failed batches changed stream size to %d", count)
+	}
+}
+
+// A partitioned publisher reaches partitioned sources, and receipts of
+// different partitions settle independently.
+func TestIntegrationNATSPartitionedPublisher(t *testing.T) {
+	cfg := integrationStream(t, "PARTED", []string{"parted.>"})
+	sub := nats.Subscription{Topic: "parted.events", Group: "workers"}
+	s, err := nats.NewSubscription(cfg, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	p := nats.NewPartitionedPublisher(cfg.JS, cfg.Partitions)
+	keys := map[string]bool{}
+	for i := 0; len(keys) < 4; i++ {
+		key := fmt.Sprint("k", i)
+		keys[key] = true
+		if err := p.Publish(ctx, dove.Message{Topic: sub.Topic, Key: key, ID: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[string]bool{}
+	for len(seen) < len(keys) {
+		ds, err := s.Fetch(ctx, 2)
+		if err != nil {
+			t.Fatal(err, seen)
+		}
+		var wg sync.WaitGroup
+		for _, d := range ds {
+			seen[d.Message().ID] = true
+			wg.Go(func() {
+				if err := d.Ack(ctx); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
 	}
 }

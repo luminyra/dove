@@ -864,6 +864,42 @@ func TestIdlePartitionsBackOff(t *testing.T) {
 	})
 }
 
+// A partitioned publisher routes keys to the subjects that partitioned
+// sources consume, as the broker does.
+func TestPartitionedPublisher(t *testing.T) {
+	js, cfg := fixture()
+	cfg.Partitions = 4
+	b := brokerFor(t, cfg)
+	for _, key := range []string{"a", "b", "c", "d", "e"} {
+		m := dove.Message{Topic: "orders", Key: key}
+		requireOK(t, b.Publish(t.Context(), m))
+		requireOK(t, NewPartitionedPublisher(js, 4).Publish(t.Context(), m))
+		viaBroker, viaPublisher := js.raw[len(js.raw)-2].Subject, js.raw[len(js.raw)-1].Subject
+		if viaBroker != viaPublisher || !strings.HasPrefix(viaPublisher, "orders.") {
+			t.Fatalf("key %s: broker %s, publisher %s", key, viaBroker, viaPublisher)
+		}
+	}
+	if err := NewPartitionedPublisher(js, -1).Publish(t.Context(), dove.Message{Topic: "orders"}); err == nil {
+		t.Fatal("negative partitions")
+	}
+}
+
+// The Consumer hook tunes durables without changing what dove relies on.
+func TestConsumerHook(t *testing.T) {
+	js, cfg := fixture()
+	cfg.Partitions, cfg.AckWait = 1, time.Minute
+	cfg.Consumer = func(cc *jetstream.ConsumerConfig) {
+		cc.DeliverPolicy, cc.MaxDeliver = jetstream.DeliverNewPolicy, 10
+		cc.FilterSubject, cc.FilterSubjects, cc.MaxAckPending, cc.AckPolicy, cc.AckWait = "other", []string{"x"}, 50, jetstream.AckNonePolicy, time.Second
+	}
+	sourceFor(t, cfg)
+	cc := js.cc[0]
+	if cc.DeliverPolicy != jetstream.DeliverNewPolicy || cc.MaxDeliver != 10 || cc.FilterSubject != "orders.0" || cc.FilterSubjects != nil ||
+		cc.MaxAckPending != 1 || cc.AckPolicy != jetstream.AckExplicitPolicy || cc.AckWait != time.Minute || !strings.HasPrefix(cc.Durable, "dove_") {
+		t.Fatalf("%+v", cc)
+	}
+}
+
 func TestSystem(t *testing.T) {
 	js, cfg := fixture()
 	if dove.PublisherSystem(NewPublisher(js)) != "nats" || dove.PublisherSystem(brokerFor(t, cfg)) != "nats" {

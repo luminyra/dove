@@ -81,7 +81,11 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   another subject. Releases before this one named it after the bare group:
   set `Config.Durable` to the group name to resume that durable where it
   stopped, or the new durable starts from the beginning of the stream.
-  `nats.NewSubscription(cfg, sub)` takes the
+  Publish to partitioned topics with
+  `nats.NewPartitionedPublisher(js, partitions)` or the broker; a plain
+  `nats.NewPublisher` sends to the bare topic, which no partitioned source
+  reads. `Config.Consumer` adjusts the durable consumers dove creates, such as
+  `DeliverPolicy` for a new group. `nats.NewSubscription(cfg, sub)` takes the
   topic, group and durable in a `nats.Subscription`, apart from the connection
   settings, and replaces `NewSource` with the same fields in `Config`.
   Fetch waits out leader elections and server restarts. A deleted consumer or

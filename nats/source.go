@@ -106,6 +106,9 @@ func newSource(cfg Config, stream *jetstream.StreamConfig, readable bool) (*Sour
 			return nil, unavailable("stream")
 		}
 		var cc jetstream.ConsumerConfig
+		if cfg.Consumer != nil {
+			cfg.Consumer(&cc)
+		}
 		cc.Durable, cc.FilterSubject, cc.FilterSubjects = "dove_"+token(cfg.Group, subject), subject, nil
 		cc.AckPolicy, cc.AckWait = jetstream.AckExplicitPolicy, cfg.AckWait
 		switch {
