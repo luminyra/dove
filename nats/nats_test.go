@@ -157,6 +157,7 @@ type fakeMsg struct {
 	ack, nak, progress int
 	delay              time.Duration
 	failures           map[string]error
+	gate               chan struct{} // DoubleAck waits for it when set
 }
 
 func makeMsg() *fakeMsg {
@@ -166,7 +167,13 @@ func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) { return &m.meta, m
 func (m *fakeMsg) Data() []byte                              { return m.raw.Data }
 func (m *fakeMsg) Headers() natsgo.Header                    { return m.raw.Header }
 func (m *fakeMsg) Subject() string                           { return m.raw.Subject }
-func (m *fakeMsg) DoubleAck(context.Context) error           { m.ack++; return m.failures["ack"] }
+func (m *fakeMsg) DoubleAck(context.Context) error {
+	if m.gate != nil {
+		<-m.gate
+	}
+	m.ack++
+	return m.failures["ack"]
+}
 func (m *fakeMsg) NakWithDelay(delay time.Duration) error {
 	m.nak++
 	m.delay = delay
@@ -545,10 +552,27 @@ func TestRetryAndLeaseErrors(t *testing.T) {
 		k.mu.Unlock()
 		time.Sleep(time.Second)
 		synctest.Wait()
-		_, err = ps.Fetch(t.Context(), 1)
-		requireError(t, err, fail)
-		requireError(t, h.Ack(t.Context()), fail)
-		requireError(t, b.Close(), fail)
+		// A failed renewal revokes only its receipt, leaving it unsettled.
+		requireError(t, h.(*delivery).claim.Err(), context.Canceled)
+		requireError(t, context.Cause(h.(*delivery).claim), fail)
+		if err := h.Ack(t.Context()); err == nil || first.ack != 0 || first.nak != 1 {
+			t.Fatal("revoked receipt settled", err)
+		}
+		k.mu.Lock()
+		delete(k.failures, "update")
+		k.mu.Unlock()
+		next := makeMsg()
+		js.consumers[1].batch = []*batch{incoming(next)}
+		requireOK(t, fetch(t, ps, 1)[0].Ack(t.Context()))
+		k.mu.Lock()
+		k.failures["update"] = fail
+		k.mu.Unlock()
+		js.consumers[1].batch = []*batch{incoming(next)}
+		requireError(t, fetch(t, ps, 1)[0].Ack(t.Context()), fail)
+		if next.ack != 1 || len(ps.active) != 0 {
+			t.Fatal("settled without a lease", next.ack, len(ps.active))
+		}
+		requireOK(t, b.Close())
 	})
 }
 
@@ -582,7 +606,7 @@ func TestLostPartitionCancelsHandler(t *testing.T) {
 		default:
 			t.Fatal("lease loss left handler running")
 		}
-		requireError(t, c.Wait(), fail)
+		requireOK(t, c.Shutdown(t.Context()))
 		if m.ack != 0 || m.nak != 0 || len(s.active) != 0 {
 			t.Fatalf("stale receipt retained or settled: active %d ack %d nack %d", len(s.active), m.ack, m.nak)
 		}
@@ -662,6 +686,38 @@ func TestTransientLeaseErrorsSkipPartition(t *testing.T) {
 		requireOK(t, fetch(t, s, 2)[0].Ack(t.Context()))
 		if m.ack != 2 {
 			t.Fatal(m.ack)
+		}
+	})
+}
+
+// A slow acknowledgement holds back neither the other receipts' settlements
+// and heartbeats nor Fetch.
+func TestSlowAckBlocksNothingElse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		cfg.AckWait = 3 * time.Second
+		s := sourceFor(t, cfg)
+		slow, fast, idle := makeMsg(), makeMsg(), makeMsg()
+		slow.gate = make(chan struct{})
+		js.consumers[0].batch = []*batch{incoming(slow, fast, idle)}
+		ds := fetch(t, s, 3)
+		acked := make(chan error, 1)
+		go func() { acked <- ds[0].Ack(t.Context()) }()
+		synctest.Wait()
+		requireOK(t, ds[1].Ack(t.Context()))
+		next := makeMsg()
+		js.consumers[0].batch = []*batch{incoming(next)}
+		requireOK(t, fetch(t, s, 1)[0].Nack(t.Context(), 0))
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if idle.progress == 0 || slow.progress != 0 || fast.ack != 1 || next.nak != 1 {
+			t.Fatalf("progress %d/%d, ack %d, nak %d", idle.progress, slow.progress, fast.ack, next.nak)
+		}
+		close(slow.gate)
+		requireOK(t, <-acked)
+		requireOK(t, ds[2].Ack(t.Context()))
+		if slow.ack != 1 || len(s.active) != 0 {
+			t.Fatal(slow.ack, len(s.active))
 		}
 	})
 }

@@ -67,6 +67,9 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   unpartitioned `nats.NewSource` resumes the original named durable.
   Fetch waits out leader elections and server restarts. A deleted consumer or
   stream, a permission violation or a closed connection stops the consumer.
+  A failed claim renewal cancels only that partition's handler, leaving its
+  message to be redelivered once the claim expires. Settlements and claim
+  renewals of different receipts run in parallel.
   Idle partitions are polled less often, down to once a second.
   Atomic batches require one stream with `AllowAtomicPublish`. Servers from
   2.12.1 support the message ID header inside a batch. The transport module

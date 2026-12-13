@@ -43,10 +43,11 @@ type Source struct {
 	done         chan struct{}
 	pull         chan struct{}
 	next         int
-	mu           sync.Mutex
-	active       map[*delivery]struct{}
-	close        func() error
-	onClose      func()
+	// mu guards active only; no network request runs while it is held.
+	mu      sync.Mutex
+	active  map[*delivery]struct{}
+	close   func() error
+	onClose func()
 }
 
 // NewSource opens a subscription using cfg.Topic and cfg.Group.
@@ -355,7 +356,10 @@ type retryMetadata struct {
 }
 
 type delivery struct {
-	src      *Source
+	src *Source
+	// mu serializes this receipt's settlement and lease renewals, which
+	// advance revision.
+	mu       sync.Mutex
 	raw      jetstream.Msg
 	info     *jetstream.MsgMetadata
 	metaKey  string
@@ -363,6 +367,10 @@ type delivery struct {
 	stored   bool
 	lease    string
 	revision uint64
+	// claim ends when this receipt's partition lease is lost or the source closes.
+	claim  context.Context
+	revoke context.CancelCauseFunc
+	unlink func() bool
 }
 
 func (s *Source) delivery(ctx context.Context, msg jetstream.Msg, lease string, rev uint64) (*delivery, error) {
@@ -387,6 +395,10 @@ func (s *Source) delivery(ctx context.Context, msg jetstream.Msg, lease string, 
 				return nil, err
 			}
 		}
+	}
+	if rev != 0 {
+		d.claim, d.revoke = context.WithCancelCause(context.Background())
+		d.unlink = context.AfterFunc(s.ctx, func() { d.revoke(context.Cause(s.ctx)) })
 	}
 	s.mu.Lock()
 	s.active[d] = struct{}{}
@@ -452,10 +464,11 @@ func (d *delivery) Attempt() int { return int(d.info.NumDelivered) }
 // Rejected reports protective rejections for this durable group before this delivery.
 func (d *delivery) Rejected() int { return d.meta.Rejected }
 
-// OwnershipClaim binds processing on partitioned subscriptions to the source lease.
+// OwnershipClaim binds processing on partitioned subscriptions to the
+// receipt's partition lease.
 func (d *delivery) OwnershipClaim() ownership.Claim {
-	if d.src.cfg.Partitions > 0 {
-		return ownership.Claim{Context: d.src.ctx, Abandon: d.abandon}
+	if d.claim != nil {
+		return ownership.Claim{Context: d.claim, Abandon: d.abandon}
 	}
 	return ownership.Claim{}
 }
@@ -470,6 +483,34 @@ func (d *delivery) As(target any) bool {
 	return true
 }
 
+// forget drops a receipt that this source no longer settles. The caller holds s.mu.
+func (s *Source) forget(d *delivery) {
+	delete(s.active, d)
+	if d.unlink != nil {
+		d.unlink()
+	}
+}
+
+// isActive reports whether the source still settles d.
+func (s *Source) isActive(d *delivery) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.active[d]
+	return ok
+}
+
+// revokeLease gives up a receipt whose partition lease could not be renewed,
+// whether it was lost or the KV request failed transiently. It cancels the
+// receipt's handler without settling it: once the lease expires, any replica
+// may claim the partition and receive the message after AckWait. Other
+// partitions are unaffected. The caller holds d.mu.
+func (d *delivery) revokeLease(err error) {
+	d.src.mu.Lock()
+	d.src.forget(d)
+	d.src.mu.Unlock()
+	d.revoke(err)
+}
+
 // abandon drops only local state. After revocation the new owner controls
 // the durable and its KV claim.
 func (d *delivery) abandon(context.Context) error {
@@ -478,7 +519,7 @@ func (d *delivery) abandon(context.Context) error {
 	defer s.mu.Unlock()
 	// A voluntary Close owns the negative acknowledgement and lease release.
 	if !errors.Is(context.Cause(s.ctx), io.ErrClosedPipe) {
-		delete(s.active, d)
+		s.forget(d)
 	}
 	return nil
 }
@@ -504,23 +545,25 @@ func (d *delivery) Reject(ctx context.Context, delay time.Duration) error {
 	return d.settle(ctx, reject, delay)
 }
 
+// errInactive reports a receipt that the source no longer settles.
+var errInactive = errors.New("dove/nats: delivery no longer active")
+
+// settle runs its requests holding only this receipt's lock, so that a slow
+// acknowledgement holds back neither other receipts nor Fetch.
 func (d *delivery) settle(ctx context.Context, op settlement, delay time.Duration) error {
 	s := d.src
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := context.Cause(s.ctx); err != nil && !errors.Is(err, io.ErrClosedPipe) {
-		return err
-	}
-	if _, ok := s.active[d]; !ok {
-		return errors.New("dove/nats: delivery no longer active")
+	if !s.isActive(d) {
+		return errInactive
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	defer cancel()
 	if err := d.renewLease(ctx); err != nil {
-		s.stop(err)
+		d.revokeLease(err)
 		return err
 	}
 	if op == acknowledge {
@@ -543,7 +586,9 @@ func (d *delivery) settle(ctx context.Context, op settlement, delay time.Duratio
 			return err
 		}
 	}
-	delete(s.active, d)
+	s.mu.Lock()
+	s.forget(d)
+	s.mu.Unlock()
 	var err error
 	if op == acknowledge && d.stored {
 		err = s.meta.Purge(ctx, d.metaKey)
@@ -567,33 +612,39 @@ func (s *Source) maintain() {
 		case <-s.ctx.Done():
 			return
 		case <-t.C:
-			if err := s.renew(); err != nil {
-				s.stop(err)
-				return
-			}
+			s.renew()
 		}
 	}
 }
 
-func (s *Source) renew() error {
+// renew extends each receipt's lease and AckWait. A failed renewal affects
+// only its own receipt: a lost lease revokes it, and a failed progress signal
+// at worst lets AckWait expire, which redelivers the message. A receipt that
+// is being settled is skipped, as settling renews its lease first. A closed
+// connection is reported by Fetch.
+func (s *Source) renew() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for d := range s.active {
-		ctx, cancel := context.WithTimeout(s.ctx, s.cfg.Timeout)
-		err := d.renewLease(ctx)
-		cancel()
-		if err != nil {
-			return err
+	active := slices.Collect(maps.Keys(s.active))
+	s.mu.Unlock()
+	for _, d := range active {
+		if !d.mu.TryLock() {
+			continue
 		}
-		if err := d.raw.InProgress(); err != nil {
-			return err
+		if s.isActive(d) {
+			ctx, cancel := context.WithTimeout(s.ctx, s.cfg.Timeout)
+			if err := d.renewLease(ctx); err != nil {
+				d.revokeLease(err)
+			} else {
+				_ = d.raw.InProgress()
+			}
+			cancel()
 		}
+		d.mu.Unlock()
 	}
-	return nil
 }
 
 // renewLease fences stale acknowledgements after a replica loses its claim.
-// The source mutex serializes revisions with the background heartbeat.
+// The caller holds d.mu, which serializes revisions with the heartbeat.
 func (d *delivery) renewLease(ctx context.Context) error {
 	if d.revision == 0 {
 		return nil
@@ -619,7 +670,8 @@ func (s *Source) shutdown() error {
 	s.mu.Unlock()
 	var failures []error
 	for _, d := range active {
-		if err := d.Nack(context.Background(), 0); err != nil {
+		// A receipt settled since the snapshot needs nothing more.
+		if err := d.Nack(context.Background(), 0); err != nil && !errors.Is(err, errInactive) {
 			failures = append(failures, err)
 		}
 	}
