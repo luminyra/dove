@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -645,5 +646,74 @@ func TestRelayValidatesRetry(t *testing.T) {
 	o := openOutbox(t)
 	if err := o.Relay(dove.NewMemory(), RelayConfig{Retry: resil.Retry{Jitter: 2}}).Start(t.Context()); err == nil || !strings.Contains(err.Error(), "jitter") {
 		t.Fatal(err)
+	}
+}
+
+// A negative Retention deletes forwarded rows, dead-lettered ones included,
+// at once, and keeps dead letters that stay in the table.
+func TestRelayDeletesForwardedRowsWithoutRetention(t *testing.T) {
+	for _, withDeadLetter := range []bool{true, false} {
+		t.Run(fmt.Sprint(withDeadLetter), func(t *testing.T) {
+			o := openOutbox(t)
+			stageForRelay(t, o, dove.Message{Topic: "mail", Key: "a", ID: "ok"}, dove.Message{Topic: "mail", Key: "b", ID: "poison"}, dove.Message{Topic: "mail", ID: "free"})
+			cfg := RelayConfig{Retention: -1, Logger: slog.New(slog.DiscardHandler)}
+			if withDeadLetter {
+				cfg.DeadLetter = &deadLetters{}
+			}
+			r := o.Relay(relaySinkFunc(func(_ context.Context, ms ...dove.Message) error {
+				if ms[0].ID == "poison" {
+					return dove.Permanent(errors.New("refused"))
+				}
+				return nil
+			}), cfg)
+			_ = r.poll(t.Context())
+			var left []string
+			rows, err := o.db.Query("SELECT seq,key_hash,attempts,envelope FROM dove_outbox")
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch, err := readRecords(rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range batch {
+				m, _ := decode(row.data)
+				left = append(left, m.ID)
+			}
+			want := []string{"poison"}
+			if withDeadLetter {
+				want = nil
+			}
+			if !slices.Equal(left, want) {
+				t.Fatalf("rows left %v, want %v", left, want)
+			}
+			if err := r.cleanup(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Without retention a row that cannot be decoded is deleted too, after an
+// error log that leaves out its payload; otherwise it stays as a dead letter.
+func TestRelayDeletesUndecodableRowsWithoutRetention(t *testing.T) {
+	for _, retention := range []time.Duration{-1, 0} {
+		t.Run(fmt.Sprint(retention), func(t *testing.T) {
+			o := openOutbox(t)
+			stageForRelay(t, o, dove.Message{Topic: "mail", Key: "k", ID: "1"})
+			execRelaySQL(t, o, "UPDATE dove_outbox SET envelope='secret-link'")
+			var logs strings.Builder
+			r := o.Relay(dove.NewMemory(), RelayConfig{Retention: retention, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			if err := r.poll(t.Context()); err == nil {
+				t.Fatal("decode failure not reported")
+			}
+			var rows int
+			if err := o.db.QueryRow("SELECT COUNT(*) FROM dove_outbox").Scan(&rows); err != nil || rows != map[time.Duration]int{-1: 0, 0: 1}[retention] {
+				t.Fatal(rows, err)
+			}
+			if out := logs.String(); strings.Contains(out, "secret-link") || !strings.Contains(out, fmt.Sprintf("seq=1 lane=%d", laneOf("k"))) {
+				t.Fatal(out)
+			}
+		})
 	}
 }

@@ -28,6 +28,12 @@ type RelayConfig struct {
 	// BatchSize limits the number of rows forwarded per poll. Zero selects 100.
 	BatchSize int
 	// Retention is the lifetime of a forwarded row. Zero selects 24 hours.
+	// A negative Retention deletes each row as soon as it is forwarded, for
+	// payloads that should not outlive their delivery, such as mail with
+	// one-time links, and rows that cannot be decoded, after logging their
+	// sequence number, lane and error. Other dead letters kept in the table
+	// stay.
+	// Deduplication does not depend on forwarded rows.
 	Retention time.Duration
 	// Retry configures the publication attempts of one poll, and the wait
 	// before a later poll tries a message again: Retry.Backoff of the
@@ -105,7 +111,7 @@ func (o *Outbox) Relay(pub dove.Publisher, cfg RelayConfig) *Relay {
 		cfg.Logger = slog.Default()
 	}
 	r := &Relay{box: o, pub: pub, cfg: cfg}
-	if pub == nil || cfg.Interval < 0 || cfg.Retention < 0 || cfg.BatchSize < 0 || cfg.Lease < 0 || cfg.MaxAttempts < 0 {
+	if pub == nil || cfg.Interval < 0 || cfg.BatchSize < 0 || cfg.Lease < 0 || cfg.MaxAttempts < 0 {
 		r.setupErr = errors.New("outbox: invalid relay configuration")
 		return r
 	}
@@ -337,8 +343,14 @@ func (r *Relay) forward(ctx context.Context, row record) outcome {
 	res := outcome{seq: row.seq, attempts: row.attempts + 1}
 	msg, err := decode(row.data)
 	if err != nil {
-		// No publisher can take what cannot be decoded.
+		// No publisher can take what cannot be decoded. Without retention
+		// the row goes too, as its payload may be sensitive.
 		res.err = fmt.Errorf("outbox: decode row %d: %w", row.seq, err)
+		if r.cfg.Retention < 0 {
+			r.cfg.Logger.ErrorContext(ctx, "outbox: undecodable row deleted", "seq", row.seq, "lane", row.lane, "err", res.err)
+			res.forwarded = true
+			return res
+		}
 		res.dead = true
 		r.cfg.Logger.ErrorContext(ctx, "outbox: dead letter kept in the table", "seq", row.seq, "lane", row.lane, "err", res.err)
 		return res
@@ -415,7 +427,7 @@ func (r *Relay) settle(ctx context.Context, lane int, owner string, results []ou
 		var query string
 		var args []any
 		switch {
-		case res.forwarded && res.err == nil:
+		case res.forwarded && (res.err == nil || r.cfg.Retention < 0):
 			sent = append(sent, res.seq)
 			continue
 		case res.forwarded:
@@ -431,9 +443,13 @@ func (r *Relay) settle(ctx context.Context, lane int, owner string, results []ou
 			return err
 		}
 	}
-	// Mark exactly the published rows, a bounded number per statement.
+	// Mark exactly the published rows, or delete them without retention, a
+	// bounded number per statement.
 	for seqs := range slices.Chunk(sent, markLimit) {
 		mark, args := "UPDATE "+o.table+" SET sent=? WHERE", []any{now, lane}
+		if r.cfg.Retention < 0 {
+			mark, args = "DELETE FROM "+o.table+" WHERE", []any{lane}
+		}
 		mark += " lane=? AND sent IS NULL AND seq IN (?" + strings.Repeat(",?", len(seqs)-1) + ")"
 		if _, err := tx.ExecContext(ctx, o.bind(mark), append(args, seqs...)...); err != nil {
 			return err
