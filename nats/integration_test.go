@@ -223,6 +223,7 @@ func TestIntegrationNATSLegacyDurableResume(t *testing.T) {
 	if err := first.DoubleAck(ctx); err != nil {
 		t.Fatal(err)
 	}
+	cfg.Durable = cfg.Group // Keep the durable created before derived names.
 	s, err := nats.NewSource(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -237,6 +238,53 @@ func TestIntegrationNATSLegacyDurableResume(t *testing.T) {
 	}
 	if err := ds[0].Ack(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// One group subscribing to two subjects receives each subject's messages on
+// its own subscription, and an explicit durable is never repointed.
+func TestIntegrationNATSGroupSubjects(t *testing.T) {
+	cfg := integrationStream(t, "SUBJECTS", []string{"subjects.>"})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cfg.Partitions, cfg.Group = 0, "payments"
+	p := nats.NewPublisher(cfg.JS)
+	sources := map[string]*nats.Source{}
+	for _, topic := range []string{"subjects.created", "subjects.cancelled"} {
+		cfg.Topic = topic
+		s, err := nats.NewSource(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		sources[topic] = s
+		if err := p.Publish(ctx, dove.Message{Topic: topic, ID: topic}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for topic, s := range sources {
+		ds, err := s.Fetch(ctx, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ds) != 1 || ds[0].Message().ID != topic {
+			t.Fatalf("subscription to %s received %d messages, first %v", topic, len(ds), ds[0].Message())
+		}
+		if err := ds[0].Ack(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg.Durable = "payments"
+	cfg.Topic = "subjects.created"
+	s, err := nats.NewSource(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	cfg.Topic = "subjects.cancelled"
+	if s, err := nats.NewSource(cfg); err == nil {
+		s.Close()
+		t.Fatal("repointed an explicit durable")
 	}
 }
 

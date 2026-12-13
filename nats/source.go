@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,17 +50,22 @@ type Source struct {
 	onClose func()
 }
 
-// NewSource opens a subscription using cfg.Topic and cfg.Group.
+// NewSource opens a subscription using cfg.Topic, cfg.Group and cfg.Durable.
 func NewSource(cfg Config) (*Source, error) {
 	return newSource(cfg, nil, true)
 }
 
-func newSource(cfg Config, stream *jetstream.StreamConfig, legacy bool) (*Source, error) {
+// newSource names an unpartitioned consumer after its group and subject when
+// readable is set, and after their digest otherwise, as Broker.Subscribe does.
+func newSource(cfg Config, stream *jetstream.StreamConfig, readable bool) (*Source, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	if cfg.Topic == "" || cfg.Group == "" {
 		return nil, errors.New("dove/nats: topic and group are required")
+	}
+	if cfg.Durable != "" && (cfg.Partitions > 0 || len(cfg.Durable) > maxDurable || strings.ContainsAny(cfg.Durable, invalidDurable)) {
+		return nil, fmt.Errorf("dove/nats: invalid durable %q; it cannot contain whitespace, '.', '*', '>', '/' or '\\', exceed %d bytes, or name partitioned consumers", cfg.Durable, maxDurable)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout)
 	defer cancel()
@@ -90,11 +96,19 @@ func newSource(cfg Config, stream *jetstream.StreamConfig, legacy bool) (*Source
 		if stream != nil && !containsSubject(stream, subject) {
 			return nil, unavailable("stream")
 		}
-		cc := jetstream.ConsumerConfig{Durable: "dove_" + token(cfg.Group, subject), FilterSubject: subject, AckPolicy: jetstream.AckExplicitPolicy, AckWait: cfg.AckWait}
-		if cfg.Partitions > 0 {
+		var cc jetstream.ConsumerConfig
+		cc.Durable, cc.FilterSubject, cc.FilterSubjects = "dove_"+token(cfg.Group, subject), subject, nil
+		cc.AckPolicy, cc.AckWait = jetstream.AckExplicitPolicy, cfg.AckWait
+		switch {
+		case cfg.Partitions > 0:
 			cc.MaxAckPending = 1
-		} else if legacy {
-			cc.Durable = cfg.Group
+		case cfg.Durable != "":
+			cc.Durable = cfg.Durable
+		case readable:
+			cc.Durable = durableName(cfg.Group, subject)
+		}
+		if err := checkFilter(ctx, cfg.JS, cfg.Stream, cc.Durable, subject); err != nil {
+			return nil, err
 		}
 		c, err := cfg.JS.CreateOrUpdateConsumer(ctx, cfg.Stream, cc)
 		if err != nil {
@@ -106,6 +120,68 @@ func newSource(cfg Config, stream *jetstream.StreamConfig, legacy bool) (*Source
 	s.close = sync.OnceValue(s.shutdown)
 	go s.maintain()
 	return s, nil
+}
+
+// invalidDurable lists the characters JetStream refuses in consumer names.
+const invalidDurable = ">*. /\\\t\r\n"
+
+// maxDurable is the longest consumer name the server accepts; derived names
+// stay within readableDurable bytes.
+const (
+	maxDurable      = 255
+	readableDurable = 64
+)
+
+// durableName derives the default consumer name of group on subject: both
+// names spelled in characters JetStream accepts, '*' as "any", '>' as "all"
+// and other punctuation such as '.' as '-', cut to fit, then a digest of the
+// exact pair, so that names that read alike stay distinct.
+func durableName(group, subject string) string {
+	sum := token(group, subject)[:8]
+	name := clean(group) + "_" + clean(subject)
+	if limit := readableDurable - len(sum) - 1; len(name) > limit {
+		name = name[:limit]
+	}
+	return name + "_" + sum
+}
+
+func clean(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '*':
+			b.WriteString("any")
+		case r == '>':
+			b.WriteString("all")
+		case r == '_' || r == '-' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
+}
+
+// checkFilter refuses to point an existing durable at another subject, which
+// CreateOrUpdateConsumer would do silently, moving the durable's other
+// subscribers along with it.
+func checkFilter(ctx context.Context, js jetstream.JetStream, stream, durable, subject string) error {
+	c, err := js.Consumer(ctx, stream, durable)
+	if errors.Is(err, jetstream.ErrConsumerNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	cc := c.CachedInfo().Config
+	filters := cc.FilterSubjects
+	if cc.FilterSubject != "" {
+		filters = append([]string{cc.FilterSubject}, filters...)
+	}
+	if slices.Equal(filters, []string{subject}) {
+		return nil
+	}
+	return fmt.Errorf("dove/nats: durable %q on stream %q filters %q, not %q; set Config.Durable to another name or delete that consumer", durable, stream, strings.Join(filters, ","), subject)
 }
 
 // KeyOrdered reports whether KV partition claims serialize deliveries.

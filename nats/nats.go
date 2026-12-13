@@ -33,6 +33,10 @@ type Config struct {
 	Topic string `json:"topic" env:"NATS_TOPIC"`
 	// Group identifies the durable subscriber group for NewSource.
 	Group string `json:"group" env:"NATS_GROUP"`
+	// Durable names the JetStream consumer of an unpartitioned NewSource.
+	// Empty derives a name from Group and Topic, such as
+	// payments_orders-created_1a2b3c4d. NewBroker ignores it.
+	Durable string `json:"durable" env:"NATS_DURABLE"`
 	// Timeout bounds setup and internal requests. Zero selects five seconds.
 	Timeout time.Duration `json:"timeout" env:"NATS_TIMEOUT" default:"5s"`
 	// AckWait sets the durable acknowledgement deadline. Zero uses the server default.
@@ -126,7 +130,7 @@ func (b *broker) Subscribe(topic, group string) (dove.Source, error) {
 		return nil, io.ErrClosedPipe
 	}
 	cfg := b.cfg
-	cfg.Topic, cfg.Group = topic, group
+	cfg.Topic, cfg.Group, cfg.Durable = topic, group, ""
 	s, err := newSource(cfg, &b.info, false)
 	if err != nil {
 		return nil, err

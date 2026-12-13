@@ -74,8 +74,13 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   `AllowMsgSchedules` for server-side delivery schedules. Ordinary publications
   deduplicate each topic and message ID within the stream's duplicate window.
   Numbered partition subjects and renewable KV claims keep one replica per
-  active key. Configure the same partition count on each replica. The legacy
-  unpartitioned `nats.NewSource` resumes the original named durable.
+  active key. Configure the same partition count on each replica. An
+  unpartitioned `nats.NewSource` names its durable after the group and the
+  topic, such as `payments_orders-created_1a2b3c4d`, so one group can
+  subscribe to several topics, and it refuses to point an existing durable at
+  another subject. Releases before this one named it after the bare group:
+  set `Config.Durable` to the group name to resume that durable where it
+  stopped, or the new durable starts from the beginning of the stream.
   Fetch waits out leader elections and server restarts. A deleted consumer or
   stream, a permission violation or a closed connection stops the consumer.
   A failed claim renewal cancels only that partition's handler, leaving its

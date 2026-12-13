@@ -35,6 +35,9 @@ type fakeJS struct {
 	buckets   map[string]*fakeKV
 	consumers []*fakeConsumer
 	cc        []jetstream.ConsumerConfig
+	durables  map[string]jetstream.ConsumerConfig
+	kvc       []jetstream.KeyValueConfig
+	refuseKV  func(jetstream.KeyValueConfig) bool // makes CreateOrUpdateKeyValue fail
 }
 
 func fixture() (*fakeJS, Config) {
@@ -51,15 +54,33 @@ func (j *fakeJS) PublishMsg(_ context.Context, m *natsgo.Msg, _ ...jetstream.Pub
 	j.raw = append(j.raw, m)
 	return nil, j.failures["publish"]
 }
+func (j *fakeJS) Consumer(_ context.Context, _ string, name string) (jetstream.Consumer, error) {
+	if err := j.failures["lookup"]; err != nil {
+		return nil, err
+	}
+	c, ok := j.durables[name]
+	if !ok {
+		return nil, jetstream.ErrConsumerNotFound
+	}
+	return &fakeConsumer{info: jetstream.ConsumerInfo{Name: name, Config: c}}, nil
+}
 func (j *fakeJS) CreateOrUpdateConsumer(_ context.Context, _ string, c jetstream.ConsumerConfig) (jetstream.Consumer, error) {
 	j.cc = append(j.cc, c)
+	if j.durables == nil {
+		j.durables = map[string]jetstream.ConsumerConfig{}
+	}
+	j.durables[c.Durable] = c
 	f := new(fakeConsumer)
 	j.consumers = append(j.consumers, f)
 	return f, j.failures["consumer"]
 }
 func (j *fakeJS) CreateOrUpdateKeyValue(_ context.Context, c jetstream.KeyValueConfig) (jetstream.KeyValue, error) {
+	j.kvc = append(j.kvc, c)
 	if err := j.failures["createKV"]; err != nil {
 		return nil, err
+	}
+	if j.refuseKV != nil && j.refuseKV(c) {
+		return nil, &jetstream.APIError{Code: 400, Description: "invalid configuration"}
 	}
 	k := j.buckets[c.Bucket]
 	if k == nil {
@@ -88,9 +109,10 @@ func (e fakeEntry) Value() []byte { return e.data }
 type fakeKV struct {
 	mu sync.Mutex
 	jetstream.KeyValue
-	data     map[string][]byte
-	failures map[string]error
-	revision uint64
+	data      map[string][]byte
+	failures  map[string]error
+	revision  uint64
+	purgeOpts int
 }
 
 func (k *fakeKV) Get(_ context.Context, key string) (jetstream.KeyValueEntry, error) {
@@ -137,9 +159,10 @@ func (k *fakeKV) Update(ctx context.Context, key string, v []byte, rev uint64) (
 	}
 	return k.write(key, v)
 }
-func (k *fakeKV) Purge(_ context.Context, key string, _ ...jetstream.KVDeleteOpt) error {
+func (k *fakeKV) Purge(_ context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	k.purgeOpts += len(opts)
 	delete(k.data, key)
 	return k.failures["purge"]
 }
@@ -207,6 +230,7 @@ type fakeConsumer struct {
 	errs        []error // returned once each by FetchNoWait before err
 }
 
+func (f *fakeConsumer) CachedInfo() *jetstream.ConsumerInfo { return &f.info }
 func (f *fakeConsumer) FetchNoWait(int) (jetstream.MessageBatch, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -269,7 +293,7 @@ func TestRoundTripAndSettlements(t *testing.T) {
 		js, cfg := fixture()
 		s := sourceFor(t, cfg)
 		defer s.Close()
-		if js.cc[0].Durable != cfg.Group || js.cc[0].FilterSubject != cfg.Topic || js.cc[0].AckPolicy != jetstream.AckExplicitPolicy || s.KeyOrdered() {
+		if js.cc[0].Durable != "payments_orders_"+token("payments", "orders")[:8] || js.cc[0].FilterSubject != cfg.Topic || js.cc[0].AckPolicy != jetstream.AckExplicitPolicy || s.KeyOrdered() {
 			t.Fatal(js.cc)
 		}
 		m := dove.Message{Topic: "orders", Key: "o7", Payload: []byte("paid"), Headers: map[string]string{"traceparent": "trace"}, DeliverAt: time.Now().Add(-time.Second)}
@@ -455,7 +479,7 @@ func TestInitializationErrors(t *testing.T) {
 	_, err := b.Subscribe("unknown", "a")
 	requireError(t, err, dove.ErrUnsupported)
 	cfg.Partitions = 1
-	for _, key := range []string{"stream", "createKV", "consumer"} {
+	for _, key := range []string{"stream", "createKV", "lookup", "consumer"} {
 		js.failures[key] = fail
 		_, err := NewSource(cfg)
 		requireError(t, err, fail)
@@ -688,6 +712,90 @@ func TestTransientLeaseErrorsSkipPartition(t *testing.T) {
 			t.Fatal(m.ack)
 		}
 	})
+}
+
+// One group subscribing to two subjects gets one durable for each, so
+// neither subscription takes over the other's filter.
+func TestDurablePerSubject(t *testing.T) {
+	js, cfg := fixture()
+	created, cancelled := cfg, cfg
+	created.Topic, cancelled.Topic = "orders.created", "orders.cancelled"
+	sourceFor(t, created)
+	sourceFor(t, cancelled)
+	if len(js.durables) != 2 {
+		t.Fatalf("durables %v; want one for each subject", slices.Collect(maps.Keys(js.durables)))
+	}
+	for name, cc := range js.durables {
+		if !strings.HasPrefix(name, "payments_"+strings.ReplaceAll(cc.FilterSubject, ".", "-")+"_") {
+			t.Errorf("durable %q filters %q", name, cc.FilterSubject)
+		}
+	}
+	// A broker subscription keeps its digest name and ignores Durable.
+	b := brokerFor(t, Config{JS: js, Stream: cfg.Stream, Durable: "shared"})
+	_, err := b.Subscribe("orders.created", "payments")
+	requireOK(t, err)
+	if got := js.cc[len(js.cc)-1].Durable; got != "dove_"+token("payments", "orders.created") {
+		t.Fatalf("broker durable %q", got)
+	}
+}
+
+// An explicit Durable keeps the position of an existing consumer, such as one
+// named after the bare group, but never points it at another subject.
+func TestExplicitDurable(t *testing.T) {
+	js, cfg := fixture()
+	cfg.Topic, cfg.Durable = "orders.created", "payments"
+	sourceFor(t, cfg)
+	if got := js.cc[0]; got.Durable != "payments" || got.FilterSubject != "orders.created" {
+		t.Fatalf("consumer %+v", got)
+	}
+	sourceFor(t, cfg) // The same subject resumes the durable.
+	other := cfg
+	other.Topic = "orders.cancelled"
+	if _, err := NewSource(other); err == nil || !strings.Contains(err.Error(), `filters "orders.created", not "orders.cancelled"`) {
+		t.Fatalf("repointed durable: %v", err)
+	}
+	if got := js.durables["payments"].FilterSubject; got != "orders.created" || len(js.cc) != 2 {
+		t.Fatalf("durable filters %q after %d updates", got, len(js.cc))
+	}
+	// A consumer with several filters, or none, is not this subscription's.
+	js.durables["wide"] = jetstream.ConsumerConfig{Durable: "wide", FilterSubjects: []string{"orders.created", "orders.cancelled"}}
+	js.durables["all"] = jetstream.ConsumerConfig{Durable: "all"}
+	for _, name := range []string{"wide", "all"} {
+		cfg.Durable = name
+		if _, err := NewSource(cfg); err == nil {
+			t.Fatalf("took over consumer %q", name)
+		}
+	}
+	for _, name := range []string{"a.b", "a b", "a*", "a>", "a/b", `a\b`, strings.Repeat("a", maxDurable+1)} {
+		cfg.Durable = name
+		if _, err := NewSource(cfg); err == nil || !strings.Contains(err.Error(), "invalid durable") {
+			t.Fatalf("accepted durable %q: %v", name, err)
+		}
+	}
+	cfg.Durable, cfg.Partitions = "payments", 2
+	if _, err := NewSource(cfg); err == nil {
+		t.Fatal("named partitioned consumers")
+	}
+}
+
+func TestDurableNames(t *testing.T) {
+	long := strings.Repeat("g", 80)
+	for _, test := range []struct{ group, subject, prefix string }{
+		{"payments", "orders.created", "payments_orders-created_"},
+		{"billing", "orders.*.eu", "billing_orders-any-eu_"},
+		{"audit", "orders.>", "audit_orders-all_"},
+		{"zahlung en", "bestellungen.größe", "zahlung-en_bestellungen-gr--e_"},
+		{long, "orders", long[:readableDurable-9] + "_"},
+	} {
+		got := durableName(test.group, test.subject)
+		if !strings.HasPrefix(got, test.prefix) || len(got) > readableDurable || strings.ContainsAny(got, invalidDurable) || got[len(got)-8:] != token(test.group, test.subject)[:8] {
+			t.Errorf("durableName(%q, %q) = %q", test.group, test.subject, got)
+		}
+	}
+	// Names that read alike stay distinct.
+	if durableName("a", "orders.created") == durableName("a", "orders-created") || durableName(long+"x", "o") == durableName(long+"y", "o") {
+		t.Fatal("colliding durable names")
+	}
 }
 
 // A slow acknowledgement holds back neither the other receipts' settlements
