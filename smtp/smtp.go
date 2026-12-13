@@ -26,6 +26,7 @@ import (
 	"net/mail"
 	netsmtp "net/smtp"
 	"net/textproto"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -63,6 +64,10 @@ type Config struct {
 	From string `yaml:"from" json:"from" env:"FROM" required:"true" usage:"sender, such as Shop <no-reply@shop.example>"`
 	// Timeout bounds each delivery. Zero means 30 seconds.
 	Timeout time.Duration `yaml:"timeout" json:"timeout" env:"TIMEOUT" default:"30s" usage:"time allowed for one delivery"`
+	// LocalName is the host name sent in EHLO. Empty means the machine's
+	// host name, or localhost when it has none. Servers that check it want
+	// a name that resolves to the sending address.
+	LocalName string `yaml:"local_name" json:"local_name" env:"LOCAL_NAME" usage:"host name sent in EHLO; empty uses the machine's"`
 }
 
 // Validate reports every malformed setting. A missing address or sender is
@@ -83,6 +88,21 @@ func (cfg Config) Validate() error {
 			return nil
 		}),
 		veto.Field("security", cfg.Security, veto.OneOf(StartTLS, ImplicitTLS, Plaintext)),
+		veto.Field("username", cfg.Username, func(username string) error {
+			// net/smtp refuses PLAIN authentication in the clear to any
+			// server but this machine, on every delivery.
+			host, _, _ := net.SplitHostPort(cfg.Addr)
+			if username != "" && cfg.Security == Plaintext && host != "localhost" && host != "127.0.0.1" && host != "::1" {
+				return veto.Fail("INSECURE_AUTH", "needs security starttls or tls, unless the server is on localhost")
+			}
+			return nil
+		}),
+		veto.Field("local_name", cfg.LocalName, func(name string) error {
+			if strings.ContainsAny(name, " \t\r\n") {
+				return veto.Fail("INVALID_LOCAL_NAME", "must be a host name")
+			}
+			return nil
+		}),
 	)
 }
 
@@ -93,10 +113,29 @@ type Mail struct {
 	Text    string `json:"text"`
 }
 
-// Message returns a message on topic that carries m. Its key is the
-// recipient, so that mail that keeps failing holds back only its own
-// recipient's.
+// Validate reports a recipient that is not an email address and a missing
+// subject or text, naming each field.
+func (m Mail) Validate() error {
+	return veto.All(
+		veto.Field("to", m.To, veto.Required, func(to string) error {
+			if _, err := mail.ParseAddress(to); to != "" && err != nil {
+				return veto.Fail("INVALID_TO", "must be an email address")
+			}
+			return nil
+		}),
+		veto.Field("subject", m.Subject, veto.Required),
+		veto.Field("text", m.Text, veto.Required),
+	)
+}
+
+// Message returns a message on topic that carries m, after checking m with
+// Validate, so that a mail that could never be sent fails where it is
+// staged rather than in the relay. Its key is the recipient, so that mail
+// that keeps failing holds back only its own recipient's.
 func Message(topic string, m Mail) (dove.Message, error) {
+	if err := m.Validate(); err != nil {
+		return dove.Message{}, fmt.Errorf("smtp: %w", err)
+	}
 	payload, err := json.Marshal(m)
 	if err != nil {
 		return dove.Message{}, err
@@ -107,11 +146,12 @@ func Message(topic string, m Mail) (dove.Message, error) {
 // Publisher sends each message it publishes as an email. It is safe for
 // concurrent use.
 type Publisher struct {
-	cfg     Config
-	from    *mail.Address
-	host    string
-	logger  *slog.Logger
-	deliver dove.Handler
+	cfg       Config
+	from      *mail.Address
+	host      string
+	localName string
+	logger    *slog.Logger
+	deliver   dove.Handler
 }
 
 // New checks cfg without connecting. A nil logger means slog.Default.
@@ -134,7 +174,13 @@ func New(cfg Config, logger *slog.Logger, middleware ...dove.Middleware) (*Publi
 	if logger == nil {
 		logger = slog.Default()
 	}
-	p := &Publisher{cfg: cfg, from: from, host: host, logger: logger}
+	localName := cfg.LocalName
+	if localName == "" {
+		if localName, _ = os.Hostname(); localName == "" {
+			localName = "localhost"
+		}
+	}
+	p := &Publisher{cfg: cfg, from: from, host: host, localName: localName, logger: logger}
 	p.deliver = p.deliverOne
 	for _, m := range slices.Backward(middleware) {
 		p.deliver = m(p.deliver)
@@ -279,6 +325,9 @@ func (p *Publisher) send(ctx context.Context, m Mail) error {
 	if err != nil {
 		return &stageError{stageConnect, err}
 	}
+	// Closing the connection interrupts a blocked read or write when ctx
+	// ends, such as when a relay stops, before the deadline.
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
 	tlsConfig := &tls.Config{ServerName: p.host, MinVersion: tls.VersionTLS12}
@@ -293,7 +342,7 @@ func (p *Publisher) send(ctx context.Context, m Mail) error {
 	defer c.Close()
 	// Calling Hello makes a failed EHLO show as such rather than as the
 	// failure of the command that follows.
-	if err := c.Hello("localhost"); err != nil {
+	if err := c.Hello(p.localName); err != nil {
 		return &stageError{stageEHLO, err}
 	}
 	if p.cfg.Security == StartTLS {

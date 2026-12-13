@@ -217,7 +217,7 @@ func TestMiddlewareWrapsEachDelivery(t *testing.T) {
 	if p.logger != slog.Default() {
 		t.Error("a nil logger is not slog.Default")
 	}
-	if err := p.Publish(t.Context(), message(t, "1", Mail{To: "ada@example.test"}), message(t, "2", Mail{To: "bob@example.test"})); err != nil {
+	if err := p.Publish(t.Context(), message(t, "1", Mail{To: "ada@example.test", Subject: "x", Text: "x"}), message(t, "2", Mail{To: "bob@example.test", Subject: "x", Text: "x"})); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(order, " "); got != "outer:1 inner:1 outer:2 inner:2" {
@@ -247,8 +247,8 @@ func TestValidateReportsEveryProblem(t *testing.T) {
 	if err := (Config{Security: Plaintext}).Validate(); err != nil {
 		t.Fatalf("missing values are the required tags' job: %v", err)
 	}
-	err := Config{Addr: "nope", From: "nope", Security: "ssl"}.Validate()
-	for _, want := range []string{"addr must be host:port", "from must be", "security must be one of starttls, tls, none"} {
+	err := Config{Addr: "nope", From: "nope", Security: "ssl", LocalName: "a\r\nRSET"}.Validate()
+	for _, want := range []string{"addr must be host:port", "from must be", "security must be one of starttls, tls, none", "local_name must be a host name"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("err = %v, want %q", err, want)
 		}
@@ -337,19 +337,48 @@ func TestMessageRejectsInvalidUTF8(t *testing.T) {
 	}
 }
 
+// PLAIN authentication in the clear works only with a server on this
+// machine, so any other is refused at once rather than on every delivery.
+func TestValidateRefusesInsecureAuth(t *testing.T) {
+	for addr, ok := range map[string]bool{"mail.example.test:25": false, "localhost:25": true, "127.0.0.1:25": true, "[::1]:25": true} {
+		err := Config{Addr: addr, From: "a@example.test", Security: Plaintext, Username: "u"}.Validate()
+		if (err == nil) != ok || err != nil && !strings.Contains(err.Error(), "username needs security starttls or tls") {
+			t.Errorf("%s: %v", addr, err)
+		}
+	}
+	if err := (Config{Addr: "mail.example.test:587", From: "a@example.test", Security: StartTLS, Username: "u"}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMailValidate(t *testing.T) {
+	if err := (Mail{To: "Ada <ada@example.test>", Subject: "Hi", Text: "Hello"}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Message("app.email", Mail{To: "not an address"})
+	for _, want := range []string{"smtp: ", "to must be an email address", "subject is required", "text is required"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+	if err := (Mail{Subject: "x", Text: "x"}).Validate(); err == nil || !strings.Contains(err.Error(), "to is required") {
+		t.Fatal(err)
+	}
+}
+
 // Handle reports a message that can never be sent as a permanent failure,
 // which a dove.Consumer dead-letters at once, and other failures as they are.
 func TestHandle(t *testing.T) {
 	server := smtptest.Start(t)
 	server.Reject["gone@example.test"] = true
-	p, err := New(Config{Addr: server.Addr, From: "no-reply@example.test", Security: Plaintext}, slog.New(slog.DiscardHandler))
+	p, err := New(Config{Addr: server.Addr, From: "no-reply@example.test", Security: Plaintext, LocalName: "mailer.example.test"}, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Handle(t.Context(), message(t, "1", Mail{To: "ada@example.test", Subject: "x", Text: "x"})); err != nil {
 		t.Fatal(err)
 	}
-	if got := server.Messages(); len(got) != 1 {
+	if got := server.Messages(); len(got) != 1 || got[0].Hello != "mailer.example.test" {
 		t.Fatalf("got %+v", got)
 	}
 	if _, dropped := errors.AsType[*dropError](p.Handle(t.Context(), dove.Message{ID: "2", Payload: []byte("not json")})); !dropped {
@@ -390,6 +419,36 @@ func TestHandle(t *testing.T) {
 	}
 	if h := ds[0].Message().Headers; h["dove-attempt"] != "1" || h["dove-error"] != "smtp: RCPT TO refused with 550" {
 		t.Fatalf("dead letter %+v", h)
+	}
+}
+
+// Ending the context interrupts a delivery blocked on the server, such as
+// when a relay stops, without waiting for the timeout.
+func TestCancellationInterruptsDelivery(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		conn, err := l.Accept()
+		if err == nil {
+			defer conn.Close()
+			_, _ = conn.Read(make([]byte, 1)) // Never greet.
+		}
+	}()
+	p, err := New(Config{Addr: l.Addr().String(), From: "no-reply@example.test", Security: Plaintext, Timeout: time.Minute}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := p.Publish(ctx, message(t, "1", Mail{To: "ada@example.test", Subject: "x", Text: "x"})); err == nil {
+		t.Fatal("hung delivery succeeded")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("waited %v", d)
 	}
 }
 
