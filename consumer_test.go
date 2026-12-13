@@ -1,12 +1,16 @@
 package dove
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"maps"
 	"regexp"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -311,5 +315,178 @@ func TestConsumerLifecycleErrors(t *testing.T) {
 	}
 	if err := c.Wait(); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatal(err)
+	}
+}
+
+type flakySource struct {
+	Source
+	fetchErrs []error
+	ackErr    atomic.Pointer[error]
+}
+
+func (s *flakySource) Fetch(ctx context.Context, max int) ([]Delivery, error) {
+	if len(s.fetchErrs) > 0 {
+		err := s.fetchErrs[0]
+		s.fetchErrs = s.fetchErrs[1:]
+		return nil, err
+	}
+	ds, err := s.Source.Fetch(ctx, max)
+	for i, d := range ds {
+		ds[i] = &flakyDelivery{d, s}
+	}
+	return ds, err
+}
+
+func (s *flakySource) KeyOrdered() bool { return true }
+
+type flakyDelivery struct {
+	Delivery
+	src *flakySource
+}
+
+func (d *flakyDelivery) Ack(ctx context.Context) error {
+	if d.Message().ID == "fast" {
+		if err := d.src.ackErr.Swap(nil); err != nil {
+			return *err
+		}
+	}
+	return d.Delivery.Ack(ctx)
+}
+
+func TestConsumerSurvivesSettlementFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewMemory()
+		src := &flakySource{Source: testSubscribe(t, m, "orders", "g")}
+		ackErr := errors.New("ack timeout")
+		src.ackErr.Store(&ackErr)
+		var mu sync.Mutex
+		handled := map[string]int{}
+		var cancelled atomic.Int32
+		c := NewConsumer(src, func(ctx context.Context, msg Message) error {
+			mu.Lock()
+			handled[msg.ID]++
+			mu.Unlock()
+			if msg.ID == "fast" {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				cancelled.Add(1)
+				return ctx.Err()
+			case <-time.After(2 * time.Second):
+				return nil
+			}
+		}, ConsumerConfig{Concurrency: 4, HandlerTimeout: time.Minute})
+		if err := c.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		publish(t, m, Message{Topic: "orders", ID: "slow1"}, Message{Topic: "orders", ID: "slow2"})
+		synctest.Wait()
+		publish(t, m, Message{Topic: "orders", ID: "fast"})
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		select {
+		case <-c.done:
+			t.Fatal("stopped after a failed Ack:", c.Wait())
+		default:
+		}
+		// Closing the subscription releases the receipt whose Ack failed.
+		if err := src.Source.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Wait(); !errors.Is(err, io.ErrClosedPipe) || cancelled.Load() != 0 || handled["slow1"] != 1 || handled["slow2"] != 1 {
+			t.Fatal(err, cancelled.Load(), handled)
+		}
+		redelivered := fetch(t, testSubscribe(t, m, "orders", "g"))
+		if redelivered.Message().ID != "fast" || redelivered.Attempt() != 2 {
+			t.Fatal(redelivered.Message(), redelivered.Attempt())
+		}
+	})
+}
+
+func TestConsumerRetriesFailedFetch(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m := NewMemory()
+			unavailable := errors.New("no responders")
+			src := &flakySource{Source: testSubscribe(t, m, "orders", "g"), fetchErrs: []error{unavailable, unavailable, unavailable}}
+			start := time.Now()
+			var handled []time.Duration
+			h := func(context.Context, Message) error { handled = append(handled, time.Since(start)); return nil }
+			var logs bytes.Buffer
+			cfg := ConsumerConfig{Backoff: resil.Retry{Delay: 20 * time.Second}, Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+			c := NewConsumer(src, h, cfg)
+			if batch {
+				c = NewBatchConsumer(src, func(ctx context.Context, ms []Message) error { return h(ctx, ms[0]) }, BatchConfig{ConsumerConfig: cfg, MaxSize: 1})
+			}
+			publish(t, m, Message{Topic: "orders"})
+			if err := c.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(2 * time.Minute)
+			synctest.Wait()
+			// Waits of 20s, 40s and 80s are capped at 30s.
+			if !slices.Equal(handled, []time.Duration{80 * time.Second}) || strings.Count(logs.String(), `msg="fetch failed"`) != 3 {
+				t.Fatal(handled, logs.String())
+			}
+			// Shutdown interrupts a fetch retry.
+			src.fetchErrs = []error{unavailable}
+			publish(t, m, Message{Topic: "orders"})
+			synctest.Wait()
+			if err := c.Shutdown(t.Context()); err != nil || c.Wait() != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestConsumerStopsOnFatalFetchError(t *testing.T) {
+	invalid := errors.New("consumer deleted")
+	for _, failure := range []error{Permanent(invalid), unsupported("pull"), io.ErrClosedPipe, nil} {
+		for _, batch := range []bool{false, true} {
+			src := &sourceStub{get: func(context.Context, int) ([]Delivery, error) { return nil, failure }}
+			h := func(context.Context, Message) error { return nil }
+			c := NewConsumer(src, h, ConsumerConfig{})
+			if batch {
+				c = NewBatchConsumer(src, func(context.Context, []Message) error { return nil }, BatchConfig{})
+			}
+			if err := c.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			want := failure
+			if failure == nil {
+				want = errInvalidFetch
+			}
+			if err := c.Wait(); !errors.Is(err, want) || src.closed.Load() != 1 {
+				t.Fatal(failure, batch, err)
+			}
+		}
+	}
+}
+
+func TestBatchConsumerSurvivesSettlementFailure(t *testing.T) {
+	for _, ordering := range []Ordering{OrderNone, OrderByKey} {
+		synctest.Test(t, func(t *testing.T) {
+			m := NewMemory()
+			src := &flakySource{Source: testSubscribe(t, m, "orders", "g")}
+			ackErr := errors.New("ack timeout")
+			src.ackErr.Store(&ackErr)
+			var seen []string
+			c := NewBatchConsumer(src, func(_ context.Context, ms []Message) error {
+				for _, msg := range ms {
+					seen = append(seen, msg.ID)
+				}
+				return nil
+			}, BatchConfig{Ordering: ordering, MaxSize: 1})
+			if err := c.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			publish(t, m, Message{Topic: "orders", ID: "fast", Key: "a"}, Message{Topic: "orders", ID: "next", Key: "b"})
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if err := c.Shutdown(t.Context()); err != nil || !slices.Equal(seen, []string{"fast", "next"}) {
+				t.Fatal(seen, err)
+			}
+		})
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"github.com/luminyra/coll"
 	"github.com/luminyra/conc"
 	"github.com/luminyra/dove/internal/ownership"
-	"github.com/luminyra/fp"
 	"github.com/luminyra/resil"
 	"github.com/luminyra/rx"
 )
@@ -91,46 +90,39 @@ func emitDeliveries(ctx context.Context, e rx.Emitter[Delivery], fetch func() ([
 	}
 }
 
-func (c *Consumer) runBatches(fetch, handlers context.Context) error {
+func (c *Consumer) runBatches(fetch, handlers context.Context) {
 	// Ending fetch completes the producer, allowing Buffer to flush its
 	// partial batch before graceful shutdown closes the source.
 	source := rx.New(func(ctx context.Context, e rx.Emitter[Delivery]) func() {
 		rx.Go(ctx, func() {
-			emitDeliveries(ctx, e, func() ([]Delivery, error) {
-				batch, err := checkedFetch(fetch, c.src, c.maxSize)
-				if err != nil && fetch.Err() != nil {
-					return nil, context.Cause(fetch)
-				}
-				return batch, err
-			})
+			emitDeliveries(ctx, e, func() ([]Delivery, error) { return c.fetch(fetch, c.maxSize) })
 		})
 		return nil
 	})
 	for batch, err := range rx.Buffer(source, c.maxSize, c.maxWait).All(handlers) {
-		if err == nil {
-			if c.cfg.Ordering == OrderByKey {
-				err = c.orderedBatch(handlers, batch)
-			} else {
-				err = c.processBatch(handlers, batch)
-			}
-		}
 		if err != nil {
 			c.stopFetch(err)
-			return err
+			return
+		}
+		// Settlement failures are logged; the broker redelivers.
+		if c.cfg.Ordering == OrderByKey {
+			_ = c.orderedBatch(handlers, batch)
+		} else {
+			_ = c.processBatch(handlers, batch)
 		}
 	}
-	return nil
 }
 
 func (c *Consumer) orderedBatch(ctx context.Context, batch []Delivery) error {
 	// GroupBy preserves arrival order within a lane. Wait for all lanes
 	// before advancing to the next batch, including any in-place retries.
+	// A lane's logged settlement failure must not cancel the other lanes.
 	lanes := coll.GroupBy(batch, func(d Delivery) uint64 {
 		return keyLane(d.Message().Key, c.cfg.Concurrency)
 	})
 	g := conc.NewGroup(ctx, conc.GroupConfig{})
 	for _, lane := range lanes {
-		if err := g.Go(func(ctx context.Context) error { return c.processBatch(ctx, lane) }); err != nil {
+		if err := g.Go(func(ctx context.Context) error { _ = c.processBatch(ctx, lane); return nil }); err != nil {
 			break
 		}
 	}
@@ -169,9 +161,18 @@ func (c *Consumer) processBatch(parent context.Context, batch []Delivery) error 
 	if ctx.Err() != nil {
 		return c.interruptedBatch(ctx, batch)
 	}
-	id := func(d Delivery) string { return d.Message().ID }
-	unique := coll.UniqBy(batch, id)
-	msgs := coll.Map(unique, Delivery.Message)
+	// Read each message once, and hand the handler one copy of each ID.
+	all := coll.Map(batch, Delivery.Message)
+	first := make(map[string]int, len(batch))
+	var unique []Delivery
+	var msgs []Message
+	for i, m := range all {
+		if _, ok := first[m.ID]; !ok {
+			first[m.ID] = len(unique)
+			unique = append(unique, batch[i])
+			msgs = append(msgs, m)
+		}
+	}
 	ctx = c.handlerContext(ctx, msgs[0].Topic, "", 0)
 	remaining := coll.Map(unique, func(d Delivery) int {
 		first := d.Attempt()
@@ -220,21 +221,17 @@ func (c *Consumer) processBatch(parent context.Context, batch []Delivery) error 
 		return c.interruptedBatch(ctx, batch)
 	}
 	// Attach each duplicate receipt to the result of its representative.
-	// Every receipt still needs its own Ack or Nack.
-	results := make(map[string]fp.Result[Delivery], len(unique))
-	for i, d := range unique {
-		results[id(d)] = fp.ResultOf(d, failures[i])
-	}
-	ok, failed := coll.Partition(batch, func(d Delivery) bool { return results[id(d)].IsOk() })
+	// Every receipt still needs its own Ack or Nack, the successes first.
 	var settles []error
-	for _, d := range ok {
-		if err := c.settle(ctx, d, d.Attempt()+calls-1, nil); err != nil {
-			settles = append(settles, err)
-		}
-	}
-	for _, d := range failed {
-		if err := c.settle(ctx, d, d.Attempt()+calls-1, results[id(d)].Err()); err != nil {
-			settles = append(settles, err)
+	for _, succeeded := range []bool{true, false} {
+		for i, d := range batch {
+			err := failures[first[all[i].ID]]
+			if (err == nil) != succeeded {
+				continue
+			}
+			if err := c.logSettlement(ctx, d, c.settle(ctx, d, all[i], d.Attempt()+calls-1, err)); err != nil {
+				settles = append(settles, err)
+			}
 		}
 	}
 	return errors.Join(settles...)
@@ -243,7 +240,7 @@ func (c *Consumer) processBatch(parent context.Context, batch []Delivery) error 
 func (c *Consumer) interruptedBatch(ctx context.Context, batch []Delivery) error {
 	var failures []error
 	for _, d := range batch {
-		if err := c.interrupted(ctx, d); err != nil {
+		if err := c.logSettlement(ctx, d, c.interrupted(ctx, d)); err != nil {
 			failures = append(failures, err)
 		}
 	}

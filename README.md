@@ -37,7 +37,17 @@ attempt, group and, when available, `messaging.system`.
 Concurrency defaults to one, the handler deadline to 30 seconds, and the
 attempt limit to five. A handler should honor its context. Shutdown stops
 fetching and waits for active handlers. Close cancels them and closes the
-source. Each handler can extract tracing context from the message's Headers.
+source without waiting for them; `Wait` does. Each handler can extract
+tracing context from the message's Headers.
+
+A failed `Ack`, `Nack` or `Reject` is logged with the message ID and the broker
+redelivers the message; the consumer keeps running. A failed `Fetch` is retried
+after `Backoff`, waiting at most 30 seconds. `Wait` returns a Fetch error only
+when the source is closed (`io.ErrClosedPipe`), reports `ErrUnsupported`, or
+marks the error with `dove.Permanent`, as a source does for failures that no
+retry can clear. A source must report its closing with `io.ErrClosedPipe`;
+`dovetest.Run` checks it, and a consumer keeps retrying any other error until
+it is shut down.
 
 ## Payloads, ordering and batches
 

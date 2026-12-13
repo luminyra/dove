@@ -4,6 +4,7 @@ package dovetest
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"testing"
 	"testing/synctest"
@@ -249,6 +250,25 @@ func Run(t *testing.T, f Features, newBroker func(t *testing.T) dove.Broker) {
 		}
 		for _, id := range want {
 			ackID(t, ctx, s, id)
+		}
+	})
+
+	run("Close", func(t *testing.T, ctx context.Context, b dove.Broker) {
+		// A closed source reports io.ErrClosedPipe to a blocked Fetch and to
+		// every later one, which tells a dove.Consumer to stop.
+		s := subscribe(t, b, "orders.closed", "closed")
+		blocked := make(chan error, 1)
+		go func() {
+			_, err := s.Fetch(ctx, 1)
+			blocked <- err
+		}()
+		time.Sleep(10 * time.Millisecond)
+		requireOK(t, s.Close())
+		if err := <-blocked; !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("blocked Fetch after Close = %v; want io.ErrClosedPipe", err)
+		}
+		if _, err := s.Fetch(ctx, 1); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("Fetch after Close = %v; want io.ErrClosedPipe", err)
 		}
 	})
 }

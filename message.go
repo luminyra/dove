@@ -47,12 +47,22 @@ type Broker interface {
 }
 
 // Source represents a subscription to one topic by a consumer group.
+//
+// Once a Source is closed, by its Close method or by closing its Broker,
+// every Fetch, including one blocked when it closed, must return an error
+// matching io.ErrClosedPipe. A Consumer retries every other Fetch error
+// except those marked with Permanent or matching ErrUnsupported, so a source
+// that reports its closing otherwise keeps a Consumer retrying until the
+// Consumer itself is shut down. dovetest.Run checks this.
 type Source interface {
 	// Fetch waits for at least one delivery and returns at most max. max must be positive.
+	// A Consumer retries a failed Fetch unless the error is marked with
+	// Permanent, matches ErrUnsupported, or matches io.ErrClosedPipe.
 	Fetch(ctx context.Context, max int) ([]Delivery, error)
 	// As stores a native handle in target.
 	As(target any) bool
-	// Close releases subscription resources and unblocks Fetch.
+	// Close releases subscription resources and unblocks Fetch, which then
+	// returns an error matching io.ErrClosedPipe.
 	Close() error
 }
 
@@ -105,6 +115,7 @@ type Handler func(context.Context, Message) error
 type Middleware func(Handler) Handler
 
 // Permanent marks err for immediate dead-letter processing. A nil error stays nil.
+// Returned by Source.Fetch, it marks a failure that stops a Consumer.
 func Permanent(err error) error { return resil.Stop(err) }
 
 // AtomicPublisher makes a batch visible as a single operation.

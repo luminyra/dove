@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log/slog"
 	"maps"
 	"slices"
@@ -19,6 +20,13 @@ import (
 )
 
 var errStopped = errors.New("dove: consumer stopped")
+
+// errInvalidFetch marks a source that broke the Fetch contract.
+var errInvalidFetch = errors.New("dove: source returned invalid deliveries")
+
+// maxRetryDelay caps the waits after failed fetches. A smaller
+// Backoff.MaxDelay takes precedence.
+const maxRetryDelay = 30 * time.Second
 
 // Ordering controls how a consumer schedules messages with the same key.
 type Ordering int
@@ -49,7 +57,8 @@ type ConsumerConfig struct {
 	HandlerTimeout time.Duration
 	// MaxAttempts includes the first attempt. Zero selects five.
 	MaxAttempts int
-	// Backoff determines the redelivery delay after a transient error.
+	// Backoff determines the redelivery delay after a transient error and the
+	// wait after a failed Fetch, which is at most 30s.
 	Backoff resil.Retry
 	// DeadLetter publishes exhausted or permanent failures. Nil logs and acknowledges them.
 	DeadLetter Publisher
@@ -64,6 +73,13 @@ type ConsumerConfig struct {
 }
 
 // Consumer fetches events for a handler and implements the srv Endpoint method set.
+//
+// A failed Ack, Nack or Reject is logged and the broker redelivers the
+// message. A failed Fetch is retried after Backoff, waiting at most 30s. The
+// consumer stops with the Fetch error when the source is closed, matching
+// io.ErrClosedPipe, or reports an error marked with Permanent or matching
+// ErrUnsupported. A source that reports its closing with another error is
+// retried until the consumer is shut down; see Source.
 type Consumer struct {
 	src          Source
 	h            Handler
@@ -164,22 +180,15 @@ func (c *Consumer) Start(ctx context.Context) error {
 }
 
 func (c *Consumer) run(fetch, handlers context.Context) {
-	var settlementErr error
 	if c.batch == nil {
-		settlementErr = c.runSingles(fetch, handlers)
+		c.runSingles(fetch, handlers)
 	} else {
-		settlementErr = c.runBatches(fetch, handlers)
+		c.runBatches(fetch, handlers)
 	}
 	c.stopHandlers()
 	err := context.Cause(fetch)
 	if errors.Is(err, errStopped) {
 		err = nil
-		if errors.Is(settlementErr, context.Canceled) {
-			settlementErr = nil
-		}
-	}
-	if settlementErr != nil {
-		err = settlementErr
 	}
 	c.err = errors.Join(err, c.closeSource())
 	close(c.done)
@@ -190,9 +199,52 @@ func (c *Consumer) run(fetch, handlers context.Context) {
 func checkedFetch(ctx context.Context, src Source, max int) ([]Delivery, error) {
 	items, err := src.Fetch(ctx, max)
 	if err == nil && (len(items) == 0 || len(items) > max || slices.ContainsFunc(items, func(d Delivery) bool { return d == nil })) {
-		return nil, fmt.Errorf("dove: source returned invalid deliveries for Fetch(%d)", max)
+		return nil, fmt.Errorf("%w for Fetch(%d)", errInvalidFetch, max)
 	}
 	return items, err
+}
+
+// fatalFetch reports whether retrying a Fetch error is futile.
+func fatalFetch(err error) bool {
+	return resil.IsStop(err) || errors.Is(err, errors.ErrUnsupported) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, errInvalidFetch)
+}
+
+// fetch retries failed fetches until the source is unusable or ctx ends.
+// At-least-once delivery makes a transient broker failure safe to wait out.
+func (c *Consumer) fetch(ctx context.Context, max int) ([]Delivery, error) {
+	for failures := 1; ; failures++ {
+		items, err := checkedFetch(ctx, c.src, max)
+		if err == nil {
+			return items, nil
+		}
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		if fatalFetch(err) {
+			return nil, err
+		}
+		delay := c.boundedDelay(failures)
+		c.cfg.Logger.WarnContext(ctx, "fetch failed", "topic", c.sourceInfo.Topic, "group", c.sourceInfo.Group,
+			"failures", failures, "retry_in", delay, "err", err)
+		if waitForRetry(ctx, delay) != nil {
+			return nil, context.Cause(ctx)
+		}
+	}
+}
+
+func (c *Consumer) boundedDelay(attempt int) time.Duration {
+	return min(c.cfg.Backoff.Backoff(attempt), maxRetryDelay)
+}
+
+// logSettlement reports a failed settlement. The broker redelivers the
+// message, so the consumer keeps running.
+func (c *Consumer) logSettlement(ctx context.Context, d Delivery, err error) error {
+	if err != nil {
+		msg := d.Message()
+		c.cfg.Logger.ErrorContext(ctx, "settlement failed", "topic", msg.Topic, "message_id", msg.ID,
+			"group", c.sourceInfo.Group, "err", err)
+	}
+	return err
 }
 
 func keyLane(key string, count int) uint64 {
@@ -201,7 +253,7 @@ func keyLane(key string, count int) uint64 {
 	return h.Sum64() % uint64(count)
 }
 
-func (c *Consumer) runSingles(fetch, handlers context.Context) error {
+func (c *Consumer) runSingles(fetch, handlers context.Context) {
 	slots := conc.NewSemaphore(int64(c.cfg.Concurrency))
 	workers := conc.NewGroup(handlers, conc.GroupConfig{})
 	// Each lane keeps a completion signal for its tail. Waiting work consumes
@@ -212,7 +264,7 @@ func (c *Consumer) runSingles(fetch, handlers context.Context) error {
 		for n < c.cfg.Concurrency && slots.TryAcquire(1) {
 			n++
 		}
-		items, err := checkedFetch(fetch, c.src, n)
+		items, err := c.fetch(fetch, n)
 		if err != nil {
 			c.stopFetch(err)
 			break
@@ -241,19 +293,15 @@ func (c *Consumer) runSingles(fetch, handlers context.Context) error {
 				if ctx.Err() != nil {
 					return nil // Source.Close releases the unsettled delivery.
 				}
-				err := c.process(ctx, d)
-				if err != nil {
-					c.stopFetch(err)
-					c.stopHandlers()
-				}
-				return err
+				_ = c.process(ctx, d) // Logged; the broker redelivers.
+				return nil
 			}); err != nil {
 				c.stopFetch(err)
 				break
 			}
 		}
 	}
-	return workers.Wait()
+	_ = workers.Wait()
 }
 
 func rejectionCount(d Delivery) int {
@@ -295,7 +343,7 @@ func (c *Consumer) process(parent context.Context, d Delivery) error {
 	ctx, cancel := ownership.Context(parent, d)
 	defer cancel()
 	if ctx.Err() != nil {
-		return c.interrupted(ctx, d)
+		return c.logSettlement(ctx, d, c.interrupted(ctx, d))
 	}
 	msg := d.Message()
 	attempt := d.Attempt()
@@ -325,7 +373,7 @@ func (c *Consumer) process(parent context.Context, d Delivery) error {
 	} else {
 		err = call(ctx, attempt)
 	}
-	return c.settle(ctx, d, attempt, err)
+	return c.logSettlement(ctx, d, c.settle(ctx, d, msg, attempt, err))
 }
 
 // retryInPlace holds the lane during backoff, including policy rejections.
@@ -389,12 +437,12 @@ func releaseIfRevoked(ctx context.Context, d Delivery, err error) error {
 	return err
 }
 
-func (c *Consumer) settle(ctx context.Context, d Delivery, attempt int, err error) (result error) {
+// settle acknowledges, redelivers or dead-letters d, whose message is msg.
+func (c *Consumer) settle(ctx context.Context, d Delivery, msg Message, attempt int, err error) (result error) {
 	defer func() { result = releaseIfRevoked(ctx, d, result) }()
 	if ctx.Err() != nil {
 		return c.interrupted(ctx, d)
 	}
-	msg := d.Message()
 	log := c.cfg.Logger.With("topic", msg.Topic, "message_id", msg.ID, "attempt", attempt, "group", c.sourceInfo.Group)
 	if err == nil {
 		log.DebugContext(ctx, "message processed")
@@ -444,7 +492,7 @@ func (c *Consumer) settle(ctx context.Context, d Delivery, attempt int, err erro
 	return d.Ack(ctx)
 }
 
-// Wait waits for termination and returns the source or settlement error, if any.
+// Wait waits for termination and returns the fatal source error, if any.
 func (c *Consumer) Wait() error { <-c.done; return c.err }
 
 // Shutdown stops fetching and waits for in-flight deliveries to finish within ctx.
@@ -458,7 +506,8 @@ func (c *Consumer) Shutdown(ctx context.Context) error {
 	}
 }
 
-// Close cancels running handlers and closes the source immediately.
+// Close cancels running handlers and closes the source immediately. It does
+// not wait for the handlers to return; Wait does.
 func (c *Consumer) Close() error { c.stop(true); return c.closeSource() }
 
 func (c *Consumer) stop(force bool) {

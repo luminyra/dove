@@ -295,7 +295,7 @@ func TestBatchPartialFailureSettlesDuplicateReceipts(t *testing.T) {
 			if fetches == 1 {
 				return ds, nil
 			}
-			return nil, io.EOF
+			return nil, io.ErrClosedPipe // a closed source ends the consumer
 		}}
 		c := NewBatchConsumer(src, func(ctx context.Context, ms []Message) error {
 			if len(ms) != 3 || ms[0].ID != "A" || ms[1].ID != "B" || ms[2].ID != "C" {
@@ -306,7 +306,7 @@ func TestBatchPartialFailureSettlesDuplicateReceipts(t *testing.T) {
 		if err := c.Start(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Wait(); !errors.Is(err, io.EOF) {
+		if err := c.Wait(); !errors.Is(err, io.ErrClosedPipe) {
 			t.Fatal(err)
 		}
 		for _, d := range ds {
@@ -403,22 +403,30 @@ func TestConsumerValidationAndSettlementErrors(t *testing.T) {
 			t.Fatal("accepted invalid fetch", ds)
 		}
 	}
-	first := true
-	fake.get = func(ctx context.Context, n int) ([]Delivery, error) {
-		if !first {
-			<-ctx.Done()
-			return nil, ctx.Err()
+	// A failed Ack is logged and redelivered by the broker; it does not stop the consumer.
+	synctest.Test(t, func(t *testing.T) {
+		first := true
+		fake.get = func(ctx context.Context, n int) ([]Delivery, error) {
+			if !first {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			first = false
+			return []Delivery{&deliveryStub{msg: Message{ID: "a"}, settleErr: pending}}, nil
 		}
-		first = false
-		return []Delivery{&deliveryStub{msg: Message{ID: "a"}, settleErr: pending}}, nil
-	}
-	c := NewConsumer(fake, h, ConsumerConfig{Concurrency: 2})
-	if err := c.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Wait(); !errors.Is(err, pending) {
-		t.Fatal(err)
-	}
+		var logs bytes.Buffer
+		c := NewConsumer(fake, h, ConsumerConfig{Concurrency: 2, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+		if err := c.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if !strings.Contains(logs.String(), `level=ERROR msg="settlement failed" topic="" message_id=a`) {
+			t.Fatal(logs.String())
+		}
+		if err := c.Shutdown(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestBatchSettlementErrorsAndInvalidIndexes(t *testing.T) {
