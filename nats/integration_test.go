@@ -415,3 +415,54 @@ func TestIntegrationNATSPartitionedPublisher(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+// A schedule that a release before v0.2.0 published under the old token is
+// still delivered to its topic, next to one under the new token.
+func TestIntegrationNATSLegacyScheduleDelivered(t *testing.T) {
+	cfg := integrationStream(t, "LEGACYDUE", []string{"legacydue.>"})
+	cfg.Partitions = 0
+	sub := nats.Subscription{Topic: "legacydue.events", Group: "workers"}
+	s, err := nats.NewSubscription(cfg, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	due := time.Now().Add(2 * time.Second).UTC().Truncate(time.Second).Add(time.Second)
+	old := natsgo.NewMsg(sub.Topic + "._mq_due.legacy")
+	old.Header.Set("Dove-Id", "legacy")
+	old.Header.Set("Dove-Topic", sub.Topic)
+	old.Header.Set(jetstream.ScheduleHeader, "@at "+due.Format(time.RFC3339))
+	old.Header.Set(jetstream.ScheduleTargetHeader, sub.Topic)
+	if _, err := cfg.JS.PublishMsg(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	b, err := nats.NewBroker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if err := b.Publish(ctx, dove.Message{Topic: sub.Topic, ID: "current", DeliverAt: due}); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for len(seen) < 2 {
+		ds, err := s.Fetch(ctx, 2)
+		if err != nil {
+			t.Fatal(err, seen)
+		}
+		for _, d := range ds {
+			if time.Now().Before(due) {
+				t.Fatal("delivered before it was due", d.Message())
+			}
+			seen[d.Message().ID] = true
+			if err := d.Ack(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !seen["legacy"] || !seen["current"] {
+		t.Fatal(seen)
+	}
+}

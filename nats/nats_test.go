@@ -372,7 +372,7 @@ func TestPublishSchedulingAndCapabilities(t *testing.T) {
 		m := dove.Message{Topic: "orders", ID: "stable", Key: "k", DeliverAt: time.Now().Add(1200 * time.Millisecond), Headers: map[string]string{"Nats-Fake": "bad", "Dove-Id": "bad", "dove-error": "keep"}}
 		requireOK(t, b.Publish(t.Context(), m, m))
 		r := js.raw[0]
-		if !strings.HasPrefix(r.Subject, "orders._mq_due.") || r.Header.Get(jetstream.ScheduleTargetHeader) == "" || r.Header.Get(jetstream.MsgIDHeader) != js.raw[1].Header.Get(jetstream.MsgIDHeader) || r.Header.Get("Dove-Id") != "stable" || r.Header.Get("Nats-Fake") != "" || r.Header.Get("dove-error") != "keep" {
+		if !strings.HasPrefix(r.Subject, "orders._dove_due.") || r.Header.Get(jetstream.ScheduleTargetHeader) == "" || r.Header.Get(jetstream.MsgIDHeader) != js.raw[1].Header.Get(jetstream.MsgIDHeader) || r.Header.Get("Dove-Id") != "stable" || r.Header.Get("Nats-Fake") != "" || r.Header.Get("dove-error") != "keep" {
 			t.Fatal(r)
 		}
 		due, err := time.Parse(time.RFC3339, strings.TrimPrefix(r.Header.Get(jetstream.ScheduleHeader), "@at "))
@@ -904,6 +904,26 @@ func TestSystem(t *testing.T) {
 	js, cfg := fixture()
 	if dove.PublisherSystem(NewPublisher(js)) != "nats" || dove.PublisherSystem(brokerFor(t, cfg)) != "nats" {
 		t.Fatal("system")
+	}
+}
+
+// Delayed messages go to the new schedule subjects, or to the old ones on a
+// stream that only has those, as before an upgrade.
+func TestScheduleSubjects(t *testing.T) {
+	due := dove.Message{Topic: "orders.created", DeliverAt: time.Now().Add(time.Hour)}
+	for subjects, want := range map[string]string{
+		"orders.>": "orders.created._dove_due.",
+		"orders.created orders.created._mq_due.*":                            "orders.created._mq_due.",
+		"orders.created orders.created._mq_due.* orders.created._dove_due.*": "orders.created._dove_due.",
+	} {
+		info := &jetstream.StreamConfig{Subjects: strings.Fields(subjects), AllowMsgSchedules: true}
+		raw, err := wireMessage(due, 0, info)
+		if err != nil || !strings.HasPrefix(raw.Subject, want) {
+			t.Fatalf("%s: %v %v", subjects, raw, err)
+		}
+	}
+	if _, err := wireMessage(due, 0, &jetstream.StreamConfig{Subjects: []string{"orders.created"}, AllowMsgSchedules: true}); !errors.Is(err, dove.ErrUnsupported) {
+		t.Fatal(err)
 	}
 }
 

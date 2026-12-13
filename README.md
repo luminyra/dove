@@ -94,6 +94,10 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   message to be redelivered once the claim expires. Settlements and claim
   renewals of different receipts run in parallel.
   Idle partitions are polled less often, down to once a second.
+  A message due later waits under `<topic>._dove_due.<id>`, so a stream that
+  lists its subjects needs `<topic>._dove_due.*`; a stream covering only the
+  `<topic>._mq_due.*` subjects of earlier releases is still scheduled to, and
+  their pending schedules still fire.
   Atomic batches require one stream with `AllowAtomicPublish`. Servers from
   2.12.1 support the message ID header inside a batch. The transport module
   requires `coll` v0.1.1 for batch preparation.

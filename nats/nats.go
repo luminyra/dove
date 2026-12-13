@@ -318,7 +318,11 @@ func wireMessage(m dove.Message, parts int, info *jetstream.StreamConfig) (*nats
 		raw.Header.Set("Dove-Deliver-At", m.DeliverAt.Format(time.RFC3339Nano))
 	}
 	if m.DeliverAt.After(time.Now()) {
-		schedule := m.Topic + "._mq_due." + id
+		schedule := m.Topic + dueToken + id
+		if info != nil && !containsSubject(info, schedule) && containsSubject(info, m.Topic+legacyDueToken+id) {
+			// A stream not yet given the new subjects keeps scheduling.
+			schedule = m.Topic + legacyDueToken + id
+		}
 		if info == nil || !info.AllowMsgSchedules || !containsSubject(info, schedule) {
 			return nil, unavailable("delay")
 		}
@@ -334,6 +338,18 @@ func wireMessage(m dove.Message, parts int, info *jetstream.StreamConfig) (*nats
 	}
 	return raw, nil
 }
+
+// dueToken separates a topic from the IDs of the schedules that deliver to
+// it: a message due later is published to <topic>._dove_due.<id> and the
+// server moves it to the topic when it is due.
+const dueToken = "._dove_due."
+
+// legacyDueToken is the token of releases before dove/nats v0.2.0. Their
+// schedules still fire, as the server delivers them to their target; a
+// stream whose subjects cover only this token is still scheduled to. It
+// goes in the release after every replica has been upgraded and the old
+// schedules have fired.
+const legacyDueToken = "._mq_due."
 
 func protocolHeader(k string) bool {
 	k = strings.ToLower(k)
