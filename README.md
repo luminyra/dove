@@ -76,6 +76,26 @@ their actual delivery and transaction semantics.
 
 ## Commit an event with an order
 
-Apply `outbox.Schema(dialect)` in a migration and open the outbox with the application's SQL database. Stage the event with `box.Publisher(tx).Publish(ctx, message)` before committing the order transaction. Register `box.Relay(broker, outbox.RelayConfig{})` as a service endpoint. The relay polls every 500 milliseconds by default, preserves order per key, and retries after a failure.
+Apply `outbox.Schema(dialect)` in a migration and open the outbox with the application's SQL database. Stage the event with `box.Publisher(tx).Publish(ctx, message)` before committing the order transaction. When the transaction travels in the context, as with `github.com/luminyra/cask`, `box.TxPublisher(db.TxOf)` returns one publisher that stages in whichever transaction the publishing context carries. Register `box.Relay(broker, outbox.RelayConfig{})` as a service endpoint. The relay polls every 500 milliseconds by default, preserves order per key, and retries after a failure.
 
 A crash between broker publication and SQL commit can resend the same ID. For SQL side effects, wrap the handler with `dove.Dedup(outbox.DedupStore(box), cfg)` and call `outbox.CompleteTx(ctx, tx, key)` before committing. The runnable [payment example](outbox/example_test.go) handles the same event twice.
+
+## Send email
+
+The `smtp` package turns email into messages and sends them. `smtp.Message(topic, smtp.Mail{...})` encodes a plain-text email keyed by its recipient; stage it in the outbox with the order, and give the relay `smtp.New(cfg, logger)` as its publisher. A message that can never be sent, such as one the server refuses for good with a 5xx reply, is logged and dropped; any other failure leaves it for the relay to retry. `smtp.Config` fills from configuration with the tags of `github.com/luminyra/conf`, and `smtptest.Start` runs an in-process SMTP server for tests.
+
+```go
+msg, err := smtp.Message("shop.email", smtp.Mail{To: email, Subject: "Your order shipped", Text: body})
+if err != nil {
+	return err
+}
+if err := box.Publisher(tx).Publish(ctx, msg); err != nil {
+	return err
+}
+
+mailer, err := smtp.New(cfg.SMTP, logger)
+if err != nil {
+	return err
+}
+relay := box.Relay(mailer, outbox.RelayConfig{})
+```

@@ -13,9 +13,9 @@ require (
 	github.com/klauspost/compress v1.20.0 // indirect
 	github.com/luminyra/codec v0.2.0 // indirect
 	github.com/luminyra/conc v0.1.0 // indirect
-	github.com/luminyra/fp v0.1.0 // indirect
+	github.com/luminyra/fp v0.2.0 // indirect
 	github.com/luminyra/memo v0.1.1 // indirect
-	github.com/luminyra/resil v0.3.0 // indirect
+	github.com/luminyra/resil v0.3.1 // indirect
 	github.com/luminyra/rx v0.2.0 // indirect
 	github.com/nats-io/nkeys v0.4.16 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect

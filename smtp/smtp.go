@@ -1,0 +1,254 @@
+// Package smtp delivers email over SMTP as a dove.Publisher.
+//
+// Stage a [Mail] with [Message], typically through a transactional outbox,
+// and let the outbox relay publish to a [Publisher], which sends each
+// message to the mail server:
+//
+//	msg, err := smtp.Message("app.email", smtp.Mail{To: to, Subject: subject, Text: text})
+//	...
+//	mailer, err := smtp.New(cfg.SMTP, logger)
+//	relay := box.Relay(mailer, outbox.RelayConfig{})
+package smtp
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"mime"
+	"mime/quotedprintable"
+	"net"
+	"net/mail"
+	netsmtp "net/smtp"
+	"net/textproto"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/luminyra/dove"
+	"github.com/luminyra/veto"
+)
+
+// Security says how SMTP connections are protected.
+type Security string
+
+const (
+	// StartTLS upgrades a plain connection, usually on port 587, and fails
+	// if the server cannot.
+	StartTLS Security = "starttls"
+	// ImplicitTLS connects with TLS from the start, usually on port 465.
+	ImplicitTLS Security = "tls"
+	// Plaintext sends everything in the clear. Use it only with a local
+	// relay or a development mail catcher.
+	Plaintext Security = "none"
+)
+
+// Config locates the mail server. Its tags let github.com/luminyra/conf and
+// YAML decoders fill it.
+type Config struct {
+	// Addr is host:port.
+	Addr string `yaml:"addr" json:"addr" env:"ADDR" required:"true" usage:"mail server host:port"`
+	// Security defaults to StartTLS.
+	Security Security `yaml:"security" json:"security" env:"SECURITY" default:"starttls" usage:"starttls, tls or none"`
+	// Username, when set, logs in with PLAIN authentication, which net/smtp
+	// allows only over TLS or to localhost.
+	Username string `yaml:"username" json:"username" env:"USERNAME" usage:"SMTP login; empty sends without one"`
+	Password string `yaml:"password" json:"password" env:"PASSWORD" secret:"true" usage:"SMTP password"`
+	// From is the sender, such as "Shop <no-reply@shop.example>".
+	From string `yaml:"from" json:"from" env:"FROM" required:"true" usage:"sender, such as Shop <no-reply@shop.example>"`
+	// Timeout bounds each delivery. Zero means 30 seconds.
+	Timeout time.Duration `yaml:"timeout" json:"timeout" env:"TIMEOUT" default:"30s" usage:"time allowed for one delivery"`
+}
+
+// Validate reports every malformed setting. A missing address or sender is
+// left to the required tags, which github.com/luminyra/conf reports, and to
+// New.
+func (cfg Config) Validate() error {
+	return veto.All(
+		veto.Field("addr", cfg.Addr, func(addr string) error {
+			if _, _, err := net.SplitHostPort(addr); addr != "" && err != nil {
+				return veto.Fail("INVALID_ADDR", "must be host:port")
+			}
+			return nil
+		}),
+		veto.Field("from", cfg.From, func(from string) error {
+			if _, err := mail.ParseAddress(from); from != "" && err != nil {
+				return veto.Fail("INVALID_FROM", "must be an address such as Shop <no-reply@shop.example>")
+			}
+			return nil
+		}),
+		veto.Field("security", cfg.Security, veto.OneOf(StartTLS, ImplicitTLS, Plaintext)),
+	)
+}
+
+// Mail is a plain-text email, as a message's JSON payload carries it.
+type Mail struct {
+	To      string `json:"to"`
+	Subject string `json:"subject"`
+	Text    string `json:"text"`
+}
+
+// Message returns a message on topic that carries m. Its key is the
+// recipient, so that mail that keeps failing holds back only its own
+// recipient's.
+func Message(topic string, m Mail) (dove.Message, error) {
+	payload, err := json.Marshal(m)
+	if err != nil {
+		return dove.Message{}, err
+	}
+	return dove.Message{Topic: topic, Key: strings.ToLower(m.To), Payload: payload}, nil
+}
+
+// Publisher sends each message it publishes as an email. It is safe for
+// concurrent use.
+type Publisher struct {
+	cfg     Config
+	from    *mail.Address
+	host    string
+	logger  *slog.Logger
+	deliver dove.Handler
+}
+
+// New checks cfg without connecting. A nil logger means slog.Default.
+// middleware wraps the delivery of each message, the first outermost, such
+// as tracing it as the consumer of the span that staged it.
+func New(cfg Config, logger *slog.Logger, middleware ...dove.Middleware) (*Publisher, error) {
+	if cfg.Addr == "" || cfg.From == "" {
+		return nil, errors.New("smtp: addr and from are required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("smtp: %w", err)
+	}
+	host, _, _ := net.SplitHostPort(cfg.Addr)
+	from, _ := mail.ParseAddress(cfg.From)
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 30 * time.Second
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	p := &Publisher{cfg: cfg, from: from, host: host, logger: logger}
+	p.deliver = p.deliverOne
+	for _, m := range slices.Backward(middleware) {
+		p.deliver = m(p.deliver)
+	}
+	return p, nil
+}
+
+// Publish sends each message in turn. A message that can never be sent,
+// because its payload is not a Mail, its recipient is malformed or the
+// server refuses it for good with a 5xx reply, is logged and dropped. Any
+// other failure stops Publish, so that an outbox relay tries again later.
+func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
+	for _, msg := range msgs {
+		if err := p.deliver(ctx, msg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deliverOne sends one message. It returns nil for a message that is
+// dropped for good, after logging why. The recipient stays out of the log:
+// the message ID leads to it for whoever may read the outbox.
+func (p *Publisher) deliverOne(ctx context.Context, msg dove.Message) error {
+	var m Mail
+	if err := json.Unmarshal(msg.Payload, &m); err != nil {
+		p.logger.ErrorContext(ctx, "mail dropped: unreadable message", slog.String("id", msg.ID), slog.Any("error", err))
+		return nil
+	}
+	err := p.send(ctx, m)
+	if reply, ok := errors.AsType[*textproto.Error](err); ok && reply.Code >= 500 {
+		p.logger.WarnContext(ctx, "mail refused by the server", slog.String("id", msg.ID), slog.Int("code", reply.Code))
+		return nil
+	}
+	if err == nil {
+		p.logger.InfoContext(ctx, "mail sent", slog.String("id", msg.ID), slog.String("subject", m.Subject))
+	}
+	return err
+}
+
+func (p *Publisher) send(ctx context.Context, m Mail) error {
+	to, err := mail.ParseAddress(m.To)
+	if err != nil {
+		return &textproto.Error{Code: 501, Msg: "invalid recipient"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", p.cfg.Addr)
+	if err != nil {
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	_ = conn.SetDeadline(deadline)
+	tlsConfig := &tls.Config{ServerName: p.host, MinVersion: tls.VersionTLS12}
+	if p.cfg.Security == ImplicitTLS {
+		conn = tls.Client(conn, tlsConfig)
+	}
+	c, err := netsmtp.NewClient(conn, p.host)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	defer c.Close()
+	if p.cfg.Security == StartTLS {
+		if ok, _ := c.Extension("STARTTLS"); !ok {
+			return errors.New("smtp: the server does not offer STARTTLS")
+		}
+		if err := c.StartTLS(tlsConfig); err != nil {
+			return err
+		}
+	}
+	if p.cfg.Username != "" {
+		if err := c.Auth(netsmtp.PlainAuth("", p.cfg.Username, p.cfg.Password, p.host)); err != nil {
+			return err
+		}
+	}
+	if err := c.Mail(p.from.Address); err != nil {
+		return err
+	}
+	if err := c.Rcpt(to.Address); err != nil {
+		return err
+	}
+	w, err := c.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(p.compose(to, m)); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return c.Quit()
+}
+
+// compose writes a plain-text message. Header values are encoded and the
+// subject loses its line breaks, so no value can add a header.
+func (p *Publisher) compose(to *mail.Address, m Mail) []byte {
+	var b bytes.Buffer
+	id := make([]byte, 16)
+	rand.Read(id)
+	subject := strings.Join(strings.Fields(m.Subject), " ")
+	fmt.Fprintf(&b, "From: %s\r\n", p.from.String())
+	fmt.Fprintf(&b, "To: %s\r\n", to.String())
+	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", subject))
+	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
+	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", hex.EncodeToString(id), domainOf(p.from.Address))
+	b.WriteString("MIME-Version: 1.0\r\n")
+	b.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
+	b.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+	qp := quotedprintable.NewWriter(&b)
+	qp.Write([]byte(m.Text)) // Writes line breaks as CRLF.
+	qp.Close()
+	return b.Bytes()
+}
+
+func domainOf(address string) string {
+	return address[strings.LastIndexByte(address, '@')+1:]
+}

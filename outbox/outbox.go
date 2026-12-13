@@ -116,6 +116,29 @@ type publisher struct {
 // them eligible for relay. Rolling it back discards them with the business data.
 func (o *Outbox) Publisher(tx *sql.Tx) dove.Publisher { return publisher{o, tx} }
 
+// TxPublisher returns a publisher that stages messages in the transaction
+// txOf finds in the publishing context, such as the DB.TxOf method of
+// github.com/luminyra/cask. Code that runs in a transaction can then
+// publish without being handed the *sql.Tx, and the publisher can be
+// wrapped once, such as for tracing. Publish fails when the context carries
+// no transaction.
+func (o *Outbox) TxPublisher(txOf func(context.Context) *sql.Tx) dove.Publisher {
+	return txPublisher{o, txOf}
+}
+
+type txPublisher struct {
+	box  *Outbox
+	txOf func(context.Context) *sql.Tx
+}
+
+func (p txPublisher) Publish(ctx context.Context, msgs ...dove.Message) error {
+	tx := p.txOf(ctx)
+	if tx == nil {
+		return errors.New("outbox: no transaction in the context")
+	}
+	return publisher{p.box, tx}.Publish(ctx, msgs...)
+}
+
 func (p publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 	if p.tx == nil {
 		return errors.New("outbox: missing transaction")

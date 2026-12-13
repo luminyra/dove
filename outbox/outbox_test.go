@@ -131,6 +131,28 @@ func TestPublisherSharesBusinessTransaction(t *testing.T) {
 	})
 }
 
+type txKey struct{}
+
+func TestTxPublisherFindsTheContextTransaction(t *testing.T) {
+	o := openOutbox(t)
+	p := o.TxPublisher(func(ctx context.Context) *sql.Tx {
+		tx, _ := ctx.Value(txKey{}).(*sql.Tx)
+		return tx
+	})
+	msg := dove.Message{Topic: "orders", Key: "a"}
+	if err := p.Publish(t.Context(), msg); err == nil || !strings.Contains(err.Error(), "no transaction") {
+		t.Fatalf("outside a transaction: %v", err)
+	}
+	tx := begin(t, o)
+	if err := p.Publish(context.WithValue(t.Context(), txKey{}, tx), msg); err != nil {
+		t.Fatal(err)
+	}
+	var staged int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM dove_outbox").Scan(&staged); err != nil || staged != 1 {
+		t.Fatalf("staged %d, %v", staged, err)
+	}
+}
+
 func TestSQLLeaseAndTransactionalCompletion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		o := openOutbox(t)

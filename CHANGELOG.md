@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- The `smtp` package sends email as a `dove.Publisher`, such as an outbox relay's: `Message` encodes a plain-text `Mail` keyed by its recipient, `New` checks a `Config` with conf and YAML tags, whose `Validate` names each bad field with veto, and messages the server refuses for good are logged and dropped while other failures are retried. `smtp/smtptest` runs an SMTP server for tests.
+- `outbox.TxPublisher` stages messages in the transaction that a function finds in the publishing context, such as cask's `DB.TxOf`.
+
 ## [0.1.0] - 2026-12-09
 
 Released as `v0.1.0`, `nats/v0.1.0` and `outbox/v0.1.0`.
