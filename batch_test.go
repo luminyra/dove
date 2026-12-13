@@ -251,8 +251,14 @@ func TestBatchMaxWaitAndGracefulFlush(t *testing.T) {
 			batches = append(batches, len(ms))
 			mu.Unlock()
 			return nil
-		}, BatchConfig{Middleware: []Middleware{nil}, MaxSize: 3, MaxWait: time.Second})
+		}, BatchConfig{MaxSize: 3, MaxWait: time.Second})
 		if err := c.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		// Middleware cannot wrap a batch handler and is refused, not ignored.
+		ignored := NewBatchConsumer(testSubscribe(t, m, "orders", "audit"), func(context.Context, []Message) error { return nil },
+			BatchConfig{Middleware: []Middleware{Dedup(newDedupStore(t), DedupConfig{Group: "audit"})}})
+		if err := ignored.Start(t.Context()); err == nil || !strings.Contains(err.Error(), "Middleware") {
 			t.Fatal(err)
 		}
 		publish(t, m, Message{Topic: "orders"})
@@ -555,4 +561,13 @@ func TestOrderedBatchRejectionKeepsRetryBudget(t *testing.T) {
 			t.Fatal(tries, dead, err)
 		}
 	})
+}
+
+func newDedupStore(t *testing.T) DedupStore {
+	t.Helper()
+	s, err := NewMemoryDedup(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }

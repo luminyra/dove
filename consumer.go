@@ -140,6 +140,9 @@ func (c *Consumer) Start(ctx context.Context) error {
 	if c.src == nil || (c.h == nil && c.batch == nil) || c.cfg.Concurrency < 1 || c.cfg.MaxAttempts < 1 || c.cfg.HandlerTimeout < 0 || c.maxSize < 0 || c.maxWait < 0 || c.cfg.Ordering < OrderNone || c.cfg.Ordering > OrderByKey {
 		return errors.New("dove: invalid consumer configuration")
 	}
+	if c.batch != nil && len(c.cfg.Middleware) > 0 {
+		return errors.New("dove: batch consumers do not apply Middleware; wrap the BatchHandler instead")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

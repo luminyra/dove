@@ -19,7 +19,10 @@ type BatchHandler func(context.Context, []Message) error
 
 // BatchConfig controls message collection and settlement.
 type BatchConfig struct {
-	// ConsumerConfig supplies retry, ordering and lifecycle settings.
+	// ConsumerConfig supplies retry, ordering and lifecycle settings. Batch
+	// handlers run one batch at a time: Concurrency only sets the number of
+	// lanes that OrderByKey processes in parallel. Middleware wraps
+	// single-message handlers only, so Start refuses a nonempty Middleware.
 	ConsumerConfig
 	// MaxSize limits the number of messages in a batch. Zero selects 100.
 	MaxSize int
@@ -42,8 +45,9 @@ func (e *BatchError) Error() string {
 }
 
 // NewBatchConsumer constructs a consumer that flushes at MaxSize or MaxWait.
-// Middleware applies to single-message handlers. With OrderByKey, each batch
-// handed to the handler belongs to a single ordering lane.
+// Middleware applies to single-message handlers, and Start reports an error
+// when the configuration sets it. With OrderByKey, each batch handed to the
+// handler belongs to a single ordering lane.
 func NewBatchConsumer(src Source, h BatchHandler, cfg BatchConfig) *Consumer {
 	c := NewConsumer(src, nil, cfg.ConsumerConfig)
 	c.batch, c.maxSize, c.maxWait = h, cfg.MaxSize, cfg.MaxWait
