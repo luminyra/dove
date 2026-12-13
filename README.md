@@ -48,7 +48,8 @@ when the source is closed (`io.ErrClosedPipe`), reports `ErrUnsupported`, or
 marks the error with `dove.Permanent`, as a source does for failures that no
 retry can clear. A source must report its closing with `io.ErrClosedPipe`;
 `dovetest.Run` checks it, and a consumer keeps retrying any other error until
-it is shut down.
+it is shut down. A publisher should likewise mark a message it can never send
+with `dove.Permanent`.
 
 ## Payloads, ordering and batches
 
@@ -112,7 +113,9 @@ their actual delivery and transaction semantics.
 
 ## Commit an event with an order
 
-Apply `outbox.Schema(dialect)` in a migration and open the outbox with the application's SQL database. Stage the event with `box.Publisher(tx).Publish(ctx, message)` before committing the order transaction. When the transaction travels in the context, as with `github.com/luminyra/cask`, `box.TxPublisher(db.TxOf)` returns one publisher that stages in whichever transaction the publishing context carries. Register `box.Relay(broker, outbox.RelayConfig{})` as a service endpoint. The relay polls every 500 milliseconds by default, preserves order per key, and retries after a failure.
+Apply `box.Schema()`, one statement at a time for the outbox's table prefix and dialect, or `outbox.Schema(dialect)` in a migration, and open the outbox with the application's SQL database. Stage the event with `box.Publisher(tx).Publish(ctx, message)` before committing the order transaction. When the transaction travels in the context, as with `github.com/luminyra/cask`, `box.TxPublisher(db.TxOf)` returns one publisher that stages in whichever transaction the publishing context carries. Register `box.Relay(broker, outbox.RelayConfig{})` as a service endpoint. The relay polls every 500 milliseconds by default and preserves order per key; messages without a key have no order and are spread over lanes of their own. It claims a lane in a short transaction that writes a lease on the lane row, publishes outside any transaction, and records the results in a second short transaction, so a slow or failing broker never holds up the business transactions. Replicas forward different lanes in parallel; a lane whose relay crashed is taken over when its lease expires (`Lease`, 30 seconds by default), which can publish a message again. A key whose message fails holds back only its own later messages, for a delay that grows with each failed poll up to `Retry.MaxDelay` or five minutes: the other keys still go, and what was published is marked so that it is not published again. A failed second transaction is retried twice before the lane is left to its lease, after which the messages published but not marked go out again. One `Publish` locks the lanes of its keys in ascending order, so transactions staging the same keys cannot deadlock; a transaction that calls `Publish` several times should keep its keys in a consistent order. The schema indexes the rows still to send by lane, partially on PostgreSQL and SQLite, and the sent rows for cleanup.
+
+A message that fails with `dove.Permanent` or `ErrUnsupported`, or transiently for `MaxAttempts` polls, is a dead letter. With `DeadLetter` set, the relay publishes it under `DeadLetterTopic` with the headers `dove.Consumer` sets, including `dove-error-code`; without it, the row stays in the table with `dead` and `last_error` set, an error is logged, and cleanup keeps it. Either way the key's next message follows. `MaxAttempts` is zero by default, so a broker outage never makes dead letters. Requeue a kept dead letter with `UPDATE dove_outbox SET dead=NULL, attempts=0, retry_at=0 WHERE seq=?`.
 
 A crash between broker publication and SQL commit can resend the same ID. For SQL side effects, wrap the handler with `dove.Dedup(outbox.DedupStore(box), cfg)` and call `outbox.CompleteTx(ctx, tx, key)` before committing. The runnable [payment example](outbox/example_test.go) handles the same event twice.
 

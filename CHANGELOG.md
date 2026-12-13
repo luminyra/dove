@@ -6,14 +6,39 @@
 
 - The new module `github.com/luminyra/dove/smtp`, to be released as `smtp/v0.1.0`, sends email as a `dove.Publisher`, such as an outbox relay's: `Message` encodes a plain-text `Mail` keyed by its recipient, `New` checks a `Config` with conf and YAML tags, whose `Validate` names each bad field with veto, and messages the server refuses for good are logged and dropped while other failures are retried. `smtp/smtptest` runs an SMTP server for tests. It is a module of its own, so dove itself does not depend on veto.
 - `outbox.TxPublisher` stages messages in the transaction that a function finds in the publishing context, such as cask's `DB.TxOf`.
+- Outbox dead letters: `RelayConfig.MaxAttempts`, `DeadLetter` and `DeadLetterTopic`. A message that fails with `dove.Permanent` or `ErrUnsupported`, or transiently for `MaxAttempts` polls, goes to `DeadLetter` under `DeadLetterTopic` (`<topic>.dlq` by default) with the `dove-error`, `dove-original-topic` and `dove-attempt` headers of `dove.Consumer`. Without `DeadLetter` it stays in the table with `dead` and `last_error` set and is logged as an error; cleanup keeps it, and `UPDATE dove_outbox SET dead=NULL, attempts=0, retry_at=0 WHERE seq=?` requeues it. Either way the key's next message follows. `MaxAttempts` defaults to zero, retrying transient failures without limit. A row whose envelope cannot be decoded is kept as a dead letter.
 - `nats.Config.Durable` names the durable of an unpartitioned `NewSource`.
 - `nats.NewSubscription(cfg, nats.Subscription{Topic, Group, Durable})` opens a source with the connection settings of a `Config` and the subscription settings apart, so that one `Config` serves every subscription of a service. `Subscription` has the same YAML, JSON and environment tags as the fields it replaces. `NewSource` and `Config.Topic`, `Group` and `Durable` keep working (see Deprecated).
 - `dove.SystemPublisher` and `dove.PublisherSystem(p)` name the messaging system behind a publisher, for telemetry such as obs/oteldove. `Memory.System()` returns `"memory"`; the NATS publisher, partitioned publisher and broker return `"nats"`. Wrappers should return the system of the publisher they wrap. The outbox staging publisher wraps none and has no system.
 - `dove.RevocableDelivery`, a public optional interface for deliveries that the broker can withdraw, replaces the internal ownership convention; NATS deliveries implement it, and the consumer still recognizes the convention of transports built against earlier releases, such as nats/v0.1.0. `dove.DedupOwner(ctx)` returns the lease owner, so that a `DedupStore` of your own can fence stale handlers as the built-in ones do. `DedupConfig.Group` may be empty to use the group in `HandlerInfo`.
 - `dovetest.Run` checks that a closed source reports `io.ErrClosedPipe`, which tells a consumer to stop. The `Source` documentation states the requirement.
 - `nats.NewPartitionedPublisher(js, partitions)` routes keys to the subjects that partitioned sources read; `NewPublisher` sends to the bare topic, which they never read. `nats.Config.Consumer` adjusts the durable consumers that dove creates, such as `DeliverPolicy`, after which dove sets the fields it depends on.
+- `(*outbox.Outbox).Schema()` returns the DDL for the outbox's own table prefix and dialect, one statement per element. Outbox dead letters carry `dove-error-code` like the consumer's.
 
 ### Changed
+
+- **Migration required.** The outbox relay claims a lane in a short transaction that writes a lease on the lane row, publishes outside any transaction, and records the results in a second short transaction. Before, it published while holding the lane's row lock (on SQLite, the database write lock), so a slow broker blocked the business transactions writing to that lane, and relays starved on busy lanes. A relay now waits for the lane lock up to the larger of `Interval` and one second instead of skipping a locked lane. `RelayConfig.Lease` (30 seconds) bounds how long a lane stays with a relay that crashed; a relay stops publishing a lane after half the lease. A lane taken over can publish a message again, within at-least-once delivery. Failed messages are retried after `Retry.Backoff` of their failed polls, at most `Retry.MaxDelay` or five minutes, and a key waiting for a retry no longer fills the batch of its lane. Messages without a key are no longer ordered: they take no lane lock and are spread over 16 lanes of their own, so they no longer serialize every transaction that stages one. The relay's queries now have indexes of their own: on PostgreSQL and SQLite, a partial index `<table>_unsent` on `(lane,seq)` of the rows neither sent nor dead, which the lane discovery and the claim read, and `<table>_sent` on `(sent)` for cleanup, replacing `<table>_pending`; on MySQL, which has no partial indexes, `<table>_unsent` on `(sent,dead,lane,seq)` beside `<table>_pending`. Index names follow the table prefix. Apply `Schema` to new databases; upgrade tables created by outbox/v0.1.0 with these statements, the common ones valid on SQLite, PostgreSQL and MySQL, followed by the index statements of your dialect (replace `dove_outbox` for a custom table, in index names as well), then restart every relay on the new version together, since older relays ignore leases. Older writers may keep running until they are upgraded. Rows staged before the upgrade are forwarded in order within each lane.
+
+  ```sql
+  ALTER TABLE dove_outbox_lanes ADD COLUMN owner VARCHAR(64) NULL;
+  ALTER TABLE dove_outbox_lanes ADD COLUMN expires BIGINT NOT NULL DEFAULT 0;
+  ALTER TABLE dove_outbox ADD COLUMN key_hash CHAR(64) NOT NULL DEFAULT '';
+  ALTER TABLE dove_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE dove_outbox ADD COLUMN retry_at BIGINT NOT NULL DEFAULT 0;
+  ALTER TABLE dove_outbox ADD COLUMN last_error TEXT NULL;
+  ALTER TABLE dove_outbox ADD COLUMN dead BIGINT NULL;
+  DELETE FROM dove_outbox_lanes WHERE lane=-1; -- the old SQLite relay lock, now unused
+
+  -- PostgreSQL and SQLite:
+  CREATE INDEX IF NOT EXISTS dove_outbox_unsent ON dove_outbox(lane,seq) WHERE sent IS NULL AND dead IS NULL;
+  CREATE INDEX IF NOT EXISTS dove_outbox_sent ON dove_outbox(sent);
+  DROP INDEX IF EXISTS dove_outbox_pending;
+
+  -- MySQL:
+  CREATE INDEX dove_outbox_unsent ON dove_outbox(sent,dead,lane,seq);
+  ```
+
+  On a large PostgreSQL table, `CREATE INDEX CONCURRENTLY` (outside a transaction) avoids blocking writes while the index builds; create the new indexes before dropping `dove_outbox_pending`. Projects that compare their migrations with `outbox.Schema`, such as ward, must add the index statements to their own migration.
 
 - **NATS durable names.** An unpartitioned `nats.NewSource` names its durable after the group and the topic, such as `payments_orders-created_1a2b3c4d`: both in the characters JetStream accepts, cut to 64 bytes in all, and a digest of the exact pair. Before, it used the bare group name, so a group subscribing to two topics shared one durable and the second subscription replaced the first one's filter: one received the other's messages, and the first topic's messages reached no one. `NewSource` now also refuses to point an existing durable at another subject. Partitioned sources and `Broker.Subscribe` keep their names. To upgrade without consuming again, set `Config.Durable` (or `NATS_DURABLE`) to the old group name for each source that already runs, one topic per durable; otherwise the new durable starts from the beginning of the stream, and the old durable stays on the server until deleted, for example with `nats consumer rm <stream> <group>`.
 
@@ -24,6 +49,7 @@
 - A protective rejection waits `Backoff` of the delivery's rejections, at most 30 seconds, and a failure `Backoff` of its failures, without the rejections. Before, both used the attempt number, so after a long-open circuit a message could wait hours. `Start` checks `Backoff` with `resil.Retry.Validate`.
 - `ErrInFlight` and `ErrUnsupported` are sentinels without the stack and time of package initialization; errors that wrap them record where they were returned. This needs errs with `errs.Sentinel`.
 - Partitioned NATS sources poll idle partitions less often, doubling the wait up to one second, instead of claiming, pulling and releasing every partition every 50 milliseconds.
+- The outbox relay validates `Retry` and keeps its five-minute default limit between failed polls whatever `resil.Retry` defaults to. Rows are stored with explicit field names, unchanged on disk, so that a change to `dove.Message` cannot change their meaning.
 
 ### Deprecated
 
@@ -31,8 +57,11 @@
 
 ### Fixed
 
+- The outbox relay marks the messages it published even when another key in the same lane fails, instead of rolling the whole batch back and publishing them again on every poll. A failing key holds back only its own later messages, and the keys of a lane are published in the order of their first messages rather than at random.
 - `Dedup` releases or completes its lease even after the handler's context has ended, using the context's values and at most five seconds, so a handler timeout no longer leaves the lease behind. `ErrInFlight` is now a protective rejection like `resil.ErrRejected`: it is redelivered after the backoff, capped at 30 seconds, without counting toward `MaxAttempts`. Before, one timeout under `Dedup` sent the message to the dead-letter topic, or dropped it, without running the handler again.
 - A failed `Ack`, `Nack` or `Reject` is logged and no longer stops the consumer or cancels its other handlers. A failed `Fetch` is retried after `Backoff`, capped at 30 seconds; the consumer stops only when the source is closed (`io.ErrClosedPipe`), reports `ErrUnsupported`, or marks the error with `Permanent`. The same applies to batch consumers.
+- The outbox relay tries a failed settlement twice more, each time within its own five seconds, before leaving the lane to its lease. Before, one database hiccup held the lane for the whole lease, after which the published rows went out again.
+- One outbox `Publish` locks the lanes of its keys in ascending order, each once, so two transactions staging the same keys in different orders no longer deadlock.
 - NATS settlements and lease renewals hold only their own receipt's lock during their requests, so a slow acknowledgement no longer holds back the other receipts, the heartbeat and Fetch. A receipt being settled skips that heartbeat.
 - NATS: `Source.Fetch` waits out transient cluster errors, such as no responders, a leadership change, a server shutdown or a timeout, and marks errors that no retry can clear, such as a deleted consumer or stream, with `dove.Permanent`. A failed partition lease claim skips the partition for that pass, and a failed renewal revokes only its own receipt instead of stopping the whole source.
 

@@ -32,7 +32,11 @@ type Message struct {
 
 // Publisher sends one or more messages.
 type Publisher interface {
-	// Publish may send a prefix of msgs before reporting failure.
+	// Publish may send a prefix of msgs before reporting failure. A failure
+	// that no retry can clear, such as a message that the destination refuses
+	// for good, should be marked with Permanent or match ErrUnsupported, so
+	// that callers such as an outbox relay make it a dead letter rather than
+	// try again.
 	Publish(ctx context.Context, msgs ...Message) error
 }
 

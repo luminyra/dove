@@ -4,10 +4,12 @@ package outbox
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"errors"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -58,16 +60,16 @@ func TestIntegrationRelaysAndDedup(t *testing.T) {
 			defer db.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			for stmt := range strings.SplitSeq(Schema(test.d), ";") {
-				if strings.TrimSpace(stmt) != "" {
+			o, err := New(db, Config{Dialect: test.d})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				for _, stmt := range o.Schema() {
 					if _, err := db.ExecContext(ctx, stmt); err != nil {
 						t.Fatal(stmt, err)
 					}
 				}
-			}
-			o, err := New(db, Config{Dialect: test.d})
-			if err != nil {
-				t.Fatal(err)
 			}
 			tx := begin(t, o)
 			if err := o.Publisher(tx).Publish(ctx, dove.Message{Topic: "orders", Key: "a", ID: "a1"}, dove.Message{Topic: "orders", Key: "a", ID: "a2"}); err != nil {
@@ -96,6 +98,17 @@ func TestIntegrationRelaysAndDedup(t *testing.T) {
 			if err := r2.poll(ctx); err != nil {
 				t.Fatal(err)
 			}
+			// The first replica holds a lease on lane a, not a lock: a business
+			// transaction writing to lane a commits while it publishes.
+			writeCtx, cancelWrite := context.WithTimeout(ctx, 2*time.Second)
+			tx = begin(t, o)
+			if err := o.Publisher(tx).Publish(writeCtx, dove.Message{Topic: "orders", Key: "a", ID: "a3"}); err != nil {
+				t.Fatal("business write blocked by publication:", err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			cancelWrite()
 			close(p.resume)
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -103,9 +116,76 @@ func TestIntegrationRelaysAndDedup(t *testing.T) {
 			if err := r2.poll(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(p.ids, []string{"b1", "a1", "a2"}) {
+			if !slices.Equal(p.ids, []string{"b1", "a1", "a2", "a3"}) {
 				t.Fatal(p.ids)
 			}
+			// A crashed relay's lane is taken over once its lease expires.
+			tx = begin(t, o)
+			if err := o.Publisher(tx).Publish(ctx, dove.Message{Topic: "orders", Key: "c", ID: "c1"}, dove.Message{Topic: "orders", ID: "free"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			lane := laneOf("c")
+			if batch, err := r1.claim(ctx, lane, 10, "crashed", time.Now().Add(-time.Minute)); err != nil || len(batch) != 1 {
+				t.Fatal(batch, err)
+			}
+			if err := r2.poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(p.ids[4:], []string{"c1", "free"}) {
+				t.Fatal(p.ids)
+			}
+			// Permanent failures are kept as dead letters without a publisher
+			// for them, and no longer hold back their key.
+			tx = begin(t, o)
+			if err := o.Publisher(tx).Publish(ctx, dove.Message{Topic: "orders", Key: "d", ID: "poison"}, dove.Message{Topic: "orders", Key: "d", ID: "d2"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			poison := o.Relay(relaySinkFunc(func(ctx context.Context, ms ...dove.Message) error {
+				if ms[0].ID == "poison" {
+					return dove.Permanent(errors.New("no such subject"))
+				}
+				return p.Publish(ctx, ms...)
+			}), RelayConfig{})
+			if err := poison.poll(ctx); err == nil {
+				t.Fatal("dead letter not reported")
+			}
+			var lastError string
+			if err := db.QueryRowContext(ctx, o.bind("SELECT last_error FROM dove_outbox WHERE dead IS NOT NULL AND sent IS NULL AND key_hash=?"), keyHash("d")).Scan(&lastError); err != nil || lastError != "no such subject" {
+				t.Fatal(lastError, err)
+			}
+			if p.ids[len(p.ids)-1] != "d2" {
+				t.Fatal(p.ids)
+			}
+			// Two transactions publishing the same keys in opposite orders
+			// lock their lanes in one order and do not deadlock.
+			keys := []string{"a", "b"} // Lanes 202 and 62.
+			var wg sync.WaitGroup
+			for i := range 2 {
+				wg.Go(func() {
+					first, second := keys[i], keys[1-i]
+					tx, err := db.BeginTx(ctx, nil)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer tx.Rollback()
+					if err := o.Publisher(tx).Publish(ctx, dove.Message{Topic: "orders", Key: first}, dove.Message{Topic: "orders", Key: second}); err != nil {
+						t.Error(err)
+						return
+					}
+					time.Sleep(100 * time.Millisecond)
+					if err := tx.Commit(); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			wg.Wait()
 			for _, key := range []string{"x", "y"} {
 				s := DedupStore(o)
 				count := 0
@@ -129,4 +209,9 @@ func TestIntegrationRelaysAndDedup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func keyHash(key string) string {
+	h := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(h[:])
 }

@@ -21,11 +21,13 @@ func ExampleCompleteTx() {
 	check(err)
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	_, err = db.ExecContext(ctx, outbox.Schema(outbox.SQLite))
-	check(err)
-	_, err = db.ExecContext(ctx, "CREATE TABLE payments(order_id TEXT PRIMARY KEY)")
-	check(err)
 	box, err := outbox.New(db, outbox.Config{Dialect: outbox.SQLite})
+	check(err)
+	for _, stmt := range box.Schema() {
+		_, err = db.ExecContext(ctx, stmt)
+		check(err)
+	}
+	_, err = db.ExecContext(ctx, "CREATE TABLE payments(order_id TEXT PRIMARY KEY)")
 	check(err)
 
 	const group = "payments"

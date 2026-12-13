@@ -247,3 +247,111 @@ func TestSQLLeaseAndTransactionalCompletion(t *testing.T) {
 		}
 	})
 }
+
+// v010Schema is the SQLite DDL of outbox/v0.1.0.
+const v010Schema = `CREATE TABLE dove_outbox_lanes (lane INTEGER PRIMARY KEY);
+INSERT INTO dove_outbox_lanes(lane) VALUES (-1) ON CONFLICT(lane) DO NOTHING;
+CREATE TABLE dove_outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, lane INTEGER NOT NULL, envelope BLOB NOT NULL, sent BIGINT NULL);
+CREATE INDEX dove_outbox_pending ON dove_outbox(lane,sent,seq);
+CREATE TABLE dove_outbox_dedup (claim_key CHAR(64) PRIMARY KEY, owner VARCHAR(64) NOT NULL, done INTEGER NOT NULL, expires BIGINT NOT NULL);`
+
+// migration upgrades v0.1.0 tables, as the changelog lists for SQLite and
+// PostgreSQL.
+const migration = `ALTER TABLE dove_outbox_lanes ADD COLUMN owner VARCHAR(64) NULL;
+ALTER TABLE dove_outbox_lanes ADD COLUMN expires BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE dove_outbox ADD COLUMN key_hash CHAR(64) NOT NULL DEFAULT '';
+ALTER TABLE dove_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE dove_outbox ADD COLUMN retry_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE dove_outbox ADD COLUMN last_error TEXT NULL;
+ALTER TABLE dove_outbox ADD COLUMN dead BIGINT NULL;
+DELETE FROM dove_outbox_lanes WHERE lane=-1;
+CREATE INDEX IF NOT EXISTS dove_outbox_unsent ON dove_outbox(lane,seq) WHERE sent IS NULL AND dead IS NULL;
+CREATE INDEX IF NOT EXISTS dove_outbox_sent ON dove_outbox(sent);
+DROP INDEX IF EXISTS dove_outbox_pending;`
+
+// Rows staged by v0.1.0 are forwarded after the migration, in order within
+// each lane, as they were before.
+func TestMigrationFromV010(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "old.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(v010Schema); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"old-1", "old-2"} {
+		body, _ := json.Marshal(dove.Message{ID: id, Topic: "orders"})
+		if _, err := db.Exec("INSERT INTO dove_outbox_lanes(lane) VALUES (227) ON CONFLICT DO NOTHING; INSERT INTO dove_outbox(lane,envelope) VALUES (227,?)", body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(migration); err != nil {
+		t.Fatal(err)
+	}
+	// The migration leaves the indexes that Schema creates.
+	indexes := func() string {
+		var names string
+		if err := db.QueryRow("SELECT group_concat(name) FROM (SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name)").Scan(&names); err != nil {
+			t.Fatal(err)
+		}
+		return names
+	}
+	migrated := indexes()
+	if _, err := db.Exec(Schema(SQLite)); err != nil {
+		t.Fatal("schema after migration", err)
+	}
+	if got := indexes(); got != migrated || got != "dove_outbox_sent,dove_outbox_unsent" {
+		t.Fatalf("indexes %s after migration, %s after Schema", migrated, got)
+	}
+	o, err := New(db, Config{Dialect: SQLite})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := begin(t, o)
+	if err := o.Publisher(tx).Publish(t.Context(), dove.Message{ID: "new", Topic: "orders", Key: "k"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	r := o.Relay(relaySinkFunc(func(_ context.Context, ms ...dove.Message) error {
+		ids = append(ids, ms[0].ID)
+		return nil
+	}), RelayConfig{})
+	if err := r.poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ids, ",") != "old-1,old-2,new" {
+		t.Fatal(ids)
+	}
+}
+
+// SQLite reads a lane's batch from the partial index of pending rows, and
+// discovers lanes without scanning the table.
+func TestQueriesUseIndexes(t *testing.T) {
+	o := openOutbox(t)
+	for query, index := range map[string]string{
+		"SELECT lane FROM dove_outbox WHERE sent IS NULL AND dead IS NULL GROUP BY lane ORDER BY MIN(seq)": "USING INDEX",
+		"SELECT seq FROM dove_outbox WHERE lane=1 AND sent IS NULL AND dead IS NULL ORDER BY seq LIMIT 5":  "dove_outbox_unsent",
+	} {
+		rows, err := o.db.Query("EXPLAIN QUERY PLAN " + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		if !strings.Contains(strings.Join(plan, "; "), index) {
+			t.Errorf("%s: plan %v, want %s", query, plan, index)
+		}
+	}
+}

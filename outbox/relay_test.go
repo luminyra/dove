@@ -2,10 +2,15 @@ package outbox
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,6 +18,7 @@ import (
 	"github.com/luminyra/dove"
 	"github.com/luminyra/resil"
 	"github.com/luminyra/tick"
+	"modernc.org/sqlite"
 )
 
 type relaySinkFunc func(context.Context, ...dove.Message) error
@@ -91,7 +97,8 @@ func TestRelaySchedulingAndRetention(t *testing.T) {
 		if err := r.Wait(); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(ids, []string{"a", "b", "c"}) || calls != 3 {
+		// One call for each message, and a retry of a within the first poll.
+		if !slices.Equal(ids, []string{"a", "b", "c"}) || calls != 4 {
 			t.Fatalf("ids=%v calls=%d", ids, calls)
 		}
 		// Keep the last batch for a full retention interval.
@@ -131,7 +138,13 @@ func TestRelayReplaysAfterMarkFailure(t *testing.T) {
 		t.Fatal("mark failure lost")
 	}
 	execRelaySQL(t, o, "DROP TRIGGER fail_mark")
+	// The failed settlement kept the lane's lease; another relay takes the
+	// lane over once it expires.
 	restarted := o.Relay(sink, RelayConfig{})
+	if err := restarted.poll(t.Context()); err != nil || len(seen) != 1 {
+		t.Fatal("lane taken before its lease expired", seen, err)
+	}
+	execRelaySQL(t, o, "UPDATE dove_outbox_lanes SET expires=1")
 	if err := restarted.poll(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +210,130 @@ func TestRelaySkipsFailedLanes(t *testing.T) {
 	}
 }
 
+// sameLane returns n keys that share one lane.
+func sameLane(n int) []string {
+	keys := []string{"key-0"}
+	for i := 1; len(keys) < n; i++ {
+		if k := fmt.Sprintf("key-%d", i); sha256.Sum256([]byte(k))[0] == sha256.Sum256([]byte(keys[0]))[0] {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// A key that keeps failing holds back only its own later rows. The rows of
+// the other keys in its lane are published in the order of their first rows,
+// marked and never published again.
+func TestRelayMarksPublishedKeysWhenAnotherFails(t *testing.T) {
+	o := openOutbox(t)
+	keys := sameLane(3)
+	bad, good, late := keys[0], keys[1], keys[2]
+	stageForRelay(t, o,
+		dove.Message{Topic: "mail", Key: late, ID: "late-1"},
+		dove.Message{Topic: "mail", Key: bad, ID: "bad-1"},
+		dove.Message{Topic: "mail", Key: good, ID: "good-1"},
+		dove.Message{Topic: "mail", Key: bad, ID: "bad-2"},
+		dove.Message{Topic: "mail", Key: good, ID: "good-2"},
+		dove.Message{Topic: "mail", Key: late, ID: "late-2"},
+	)
+	var seen []string
+	fail := errors.New("450 try later")
+	failing := true
+	r := o.Relay(relaySinkFunc(func(_ context.Context, ms ...dove.Message) error {
+		for _, m := range ms {
+			seen = append(seen, m.ID)
+			if m.Key == bad && failing {
+				return fail
+			}
+		}
+		return nil
+	}), RelayConfig{BatchSize: 1, Retry: resil.Retry{Attempts: 1}})
+	lane := int(sha256.Sum256([]byte(bad))[0])
+	if n, err := r.forwardLane(t.Context(), lane, 10); !errors.Is(err, fail) || n != 4 {
+		t.Fatalf("forwarded %d, err %v; want 4 and the failure", n, err)
+	}
+	if want := []string{"late-1", "late-2", "bad-1", "good-1", "good-2"}; !slices.Equal(seen, want) {
+		t.Fatalf("published %v, want %v", seen, want)
+	}
+	// The failing key waits for its backoff; the next poll skips it.
+	seen = nil
+	if err := r.poll(t.Context()); err != nil || len(seen) != 0 {
+		t.Fatalf("poll during the backoff published %v, err %v", seen, err)
+	}
+	var attempts int
+	var lastError string
+	if err := o.db.QueryRow("SELECT attempts, last_error FROM dove_outbox WHERE retry_at > 0").Scan(&attempts, &lastError); err != nil || attempts != 1 || lastError != fail.Error() {
+		t.Fatalf("failure recorded as %d attempts, %q, %v", attempts, lastError, err)
+	}
+	execRelaySQL(t, o, "UPDATE dove_outbox SET retry_at=0")
+	if err := r.poll(t.Context()); !errors.Is(err, fail) || !slices.Equal(seen, []string{"bad-1"}) {
+		t.Fatalf("second poll published %v, err %v", seen, err)
+	}
+	execRelaySQL(t, o, "UPDATE dove_outbox SET retry_at=0")
+	seen, failing = nil, false
+	if n, err := r.forwardLane(t.Context(), lane, 10); err != nil || n != 2 || !slices.Equal(seen, []string{"bad-1", "bad-2"}) {
+		t.Fatalf("recovered lane forwarded %d with %v, err %v", n, seen, err)
+	}
+	var n int
+	if err := o.db.QueryRow("SELECT COUNT(*) FROM dove_outbox WHERE sent IS NULL").Scan(&n); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+}
+
+// Messages without a key have no order: they are spread over their own
+// lanes, which writers do not lock, and a failure holds back no other.
+func TestRelayKeylessMessagesAreIndependent(t *testing.T) {
+	o := openOutbox(t)
+	msgs := make([]dove.Message, 40)
+	for i := range msgs {
+		msgs[i] = dove.Message{Topic: "orders", ID: fmt.Sprint(i)}
+	}
+	stageForRelay(t, o, msgs...)
+	var lanes, locks int
+	if err := o.db.QueryRow("SELECT COUNT(DISTINCT lane), MIN(lane) >= 256 FROM dove_outbox").Scan(&lanes, new(bool)); err != nil || lanes < 2 {
+		t.Fatalf("keyless messages in %d lanes, %v", lanes, err)
+	}
+	if err := o.db.QueryRow("SELECT COUNT(*) FROM dove_outbox_lanes").Scan(&locks); err != nil || locks != 0 {
+		t.Fatalf("writers locked %d lanes, %v", locks, err)
+	}
+	var seen []string
+	fail := errors.New("rejected")
+	r := o.Relay(relaySinkFunc(func(_ context.Context, ms ...dove.Message) error {
+		seen = append(seen, ms[0].ID)
+		if ms[0].ID == "0" {
+			return fail
+		}
+		return nil
+	}), RelayConfig{Retry: resil.Retry{Attempts: 1}})
+	if err := r.poll(t.Context()); !errors.Is(err, fail) || len(seen) != len(msgs) {
+		t.Fatal(seen, err)
+	}
+}
+
+// More published rows than one statement marks are all marked.
+func TestRelayMarksLargeBatches(t *testing.T) {
+	o := openOutbox(t)
+	msgs := make([]dove.Message, 2*markLimit+1)
+	for i := range msgs {
+		msgs[i] = dove.Message{Topic: "orders", Key: "k", ID: fmt.Sprint(i)}
+	}
+	stageForRelay(t, o, msgs...)
+	published := 0
+	r := o.Relay(relaySinkFunc(func(_ context.Context, ms ...dove.Message) error {
+		published += len(ms)
+		return nil
+	}), RelayConfig{BatchSize: len(msgs)})
+	for range 2 {
+		if err := r.poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int
+	if err := o.db.QueryRow("SELECT COUNT(*) FROM dove_outbox WHERE sent IS NULL").Scan(&n); err != nil || n != 0 || published != len(msgs) {
+		t.Fatalf("pending %d, published %d, err %v", n, published, err)
+	}
+}
+
 func TestRelayDatabaseErrors(t *testing.T) {
 	o := openOutbox(t)
 	r := o.Relay(dove.NewMemory(), RelayConfig{})
@@ -211,6 +348,11 @@ func TestRelayDatabaseErrors(t *testing.T) {
 	if err := r.poll(t.Context()); err == nil || !strings.Contains(err.Error(), "decode row") {
 		t.Fatal(err)
 	}
+	var dead int
+	if err := o.db.QueryRow("SELECT COUNT(*) FROM dove_outbox WHERE dead IS NOT NULL AND last_error LIKE '%decode row%'").Scan(&dead); err != nil || dead != 1 {
+		t.Fatal("undecodable row not kept as a dead letter", dead, err)
+	}
+	stageForRelay(t, o, dove.Message{ID: "2", Topic: "orders", Key: "k"})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := r.forwardLane(ctx, 0, 1); !errors.Is(err, context.Canceled) {
@@ -278,7 +420,7 @@ func TestRelayEmptyLane(t *testing.T) {
 		t.Fatal("missing message table")
 	}
 	if _, err := (&Outbox{db: o.db, table: o.table, dialect: Postgres}).Relay(dove.NewMemory(), RelayConfig{}).forwardLane(t.Context(), 0, 1); err == nil {
-		t.Fatal("invalid locking dialect accepted")
+		t.Fatal("read committed isolation accepted by SQLite")
 	}
 }
 
@@ -340,14 +482,168 @@ func TestSQLiteRelaySingleActiveAcrossHandles(t *testing.T) {
 	}
 	calls := 0
 	replica := second.Relay(relaySinkFunc(func(context.Context, ...dove.Message) error { calls++; return nil }), RelayConfig{})
-	if err := replica.poll(ctx); err == nil || calls != 0 {
-		t.Errorf("competing writer lease: calls=%d, err=%v", calls, err)
+	// The first relay holds the lane's lease, not a write lock: the replica
+	// skips the lane without waiting, and a business write succeeds.
+	if err := replica.poll(ctx); err != nil || calls != 0 {
+		t.Errorf("competing lease: calls=%d, err=%v", calls, err)
 	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Publisher(tx).Publish(ctx, dove.Message{Topic: "orders", ID: "two"}); err != nil {
+		t.Fatal("business write blocked by publication:", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	calls = -1 // The replica forwards the new row, in another lane.
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	if err := replica.poll(ctx); err != nil || calls != 0 {
 		t.Fatalf("already committed row redelivered: calls=%d, err=%v", calls, err)
+	}
+}
+
+var flakyFailures atomic.Int32
+
+// registerFlaky registers flaky(), which fails while flakyFailures is
+// positive, for triggers that fail a statement a set number of times.
+var registerFlaky = sync.OnceValue(func() error {
+	return sqlite.RegisterScalarFunction("flaky", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+		if flakyFailures.Add(-1) >= 0 {
+			return nil, errors.New("connection reset")
+		}
+		return int64(0), nil
+	})
+})
+
+// A settlement that fails transiently is tried again at once, so that the
+// lane does not wait for its lease to expire.
+func TestRelayRetriesFailedSettlement(t *testing.T) {
+	if err := registerFlaky(); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		failures int32
+		marked   bool
+	}{{2, true}, {3, false}} {
+		t.Run(fmt.Sprint(test.failures), func(t *testing.T) {
+			o := openOutbox(t)
+			stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k", ID: "1"})
+			execRelaySQL(t, o, "CREATE TRIGGER flaky_settle BEFORE UPDATE OF owner ON dove_outbox_lanes WHEN NEW.owner IS NULL BEGIN SELECT flaky(); END")
+			flakyFailures.Store(test.failures)
+			t.Cleanup(func() { flakyFailures.Store(0) })
+			published := 0
+			r := o.Relay(relaySinkFunc(func(context.Context, ...dove.Message) error { published++; return nil }), RelayConfig{})
+			err := r.poll(t.Context())
+			if test.marked != (err == nil) || published != 1 {
+				t.Fatal(published, err)
+			}
+			var expires int64
+			if err := o.db.QueryRow("SELECT expires FROM dove_outbox_lanes").Scan(&expires); err != nil || test.marked != (expires == 0) || test.marked != (pending(t, o) == 0) {
+				t.Fatal(expires, pending(t, o), err)
+			}
+		})
+	}
+}
+
+// One Publish locks the lanes of its keys in ascending order, each once,
+// whatever the order of its messages, so that two transactions publishing
+// the same keys cannot wait for each other.
+func TestPublishLocksLanesInOrder(t *testing.T) {
+	o := openOutbox(t)
+	execRelaySQL(t, o, "CREATE TABLE locks(lane INTEGER)")
+	execRelaySQL(t, o, "CREATE TRIGGER lock_new AFTER INSERT ON dove_outbox_lanes BEGIN INSERT INTO locks VALUES (NEW.lane); END")
+	execRelaySQL(t, o, "CREATE TRIGGER lock_old AFTER UPDATE ON dove_outbox_lanes BEGIN INSERT INTO locks VALUES (NEW.lane); END")
+	keys := []string{"a", "b", "c", "a", "", "d"}
+	var msgs []dove.Message
+	for i, key := range keys {
+		msgs = append(msgs, dove.Message{Topic: "orders", Key: key, ID: fmt.Sprint(i)})
+	}
+	stageForRelay(t, o, msgs...)
+	var lanes []int
+	rows, err := o.db.Query("SELECT lane FROM locks ORDER BY rowid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var lane int
+		if err := rows.Scan(&lane); err != nil {
+			t.Fatal(err)
+		}
+		lanes = append(lanes, lane)
+	}
+	want := []int{laneOf("a"), laneOf("b"), laneOf("c"), laneOf("d")}
+	slices.Sort(want)
+	if !slices.Equal(lanes, slices.Compact(want)) {
+		t.Fatalf("locked lanes %v, want %v", lanes, want)
+	}
+	// Rows keep the order of the messages.
+	rows, err = o.db.Query("SELECT seq,key_hash,attempts,envelope FROM dove_outbox ORDER BY seq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := readRecords(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, row := range batch {
+		m, err := decode(row.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, m.ID)
+	}
+	if !slices.Equal(ids, []string{"0", "1", "2", "3", "4", "5"}) {
+		t.Fatal(ids)
+	}
+}
+
+// The Schema method names every table and index after the outbox's own
+// prefix, one statement at a time.
+func TestSchemaForTable(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	o, err := New(db, Config{Dialect: SQLite, Table: "tenant_outbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		for _, stmt := range o.Schema() {
+			if strings.Contains(stmt, ";") || strings.Contains(stmt, "dove_") {
+				t.Fatalf("statement %q", stmt)
+			}
+			execRelaySQL(t, o, stmt)
+		}
+	}
+	stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k"})
+	if err := o.Relay(dove.NewMemory(), RelayConfig{}).poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []Dialect{Postgres, MySQL} {
+		o.dialect = d
+		joined := strings.Join(o.Schema(), ";\n") + ";"
+		if want := strings.ReplaceAll(Schema(d), "dove_outbox", "tenant_outbox"); joined != want {
+			t.Fatalf("%s:\n%s\nwant\n%s", d, joined, want)
+		}
+	}
+	if (&Outbox{dialect: "oracle"}).Schema() != nil {
+		t.Fatal("unknown dialect")
+	}
+}
+
+func TestRelayValidatesRetry(t *testing.T) {
+	o := openOutbox(t)
+	if err := o.Relay(dove.NewMemory(), RelayConfig{Retry: resil.Retry{Jitter: 2}}).Start(t.Context()); err == nil || !strings.Contains(err.Error(), "jitter") {
+		t.Fatal(err)
 	}
 }

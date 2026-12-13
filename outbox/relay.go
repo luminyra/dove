@@ -1,21 +1,27 @@
 package outbox
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/luminyra/coll"
 	"github.com/luminyra/dove"
+	"github.com/luminyra/dove/internal/envelope"
+	"github.com/luminyra/errs"
 	"github.com/luminyra/resil"
 	"github.com/luminyra/tick"
 )
 
-// RelayConfig controls polling, publication retries, and retention.
+// RelayConfig controls polling, publication retries, dead letters and retention.
 type RelayConfig struct {
 	// Interval is the time between polls. Zero selects 500 milliseconds.
 	Interval time.Duration
@@ -23,11 +29,32 @@ type RelayConfig struct {
 	BatchSize int
 	// Retention is the lifetime of a forwarded row. Zero selects 24 hours.
 	Retention time.Duration
-	// Retry configures publication attempts before leaving rows for the next poll.
+	// Retry configures the publication attempts of one poll, and the wait
+	// before a later poll tries a message again: Retry.Backoff of the
+	// message's failed polls, at most Retry.MaxDelay, or five minutes when
+	// MaxDelay is zero.
 	Retry resil.Retry
+	// Lease is how long a relay holds a lane it forwards. Another relay takes
+	// the lane over once the lease expires, such as after a crash. A relay
+	// stops publishing a lane's messages after half the lease, so set it well
+	// above the clock difference between replicas. Zero selects 30 seconds.
+	Lease time.Duration
+	// MaxAttempts is the number of failed polls after which a message is a
+	// dead letter. Zero retries transient failures without limit. Failures
+	// marked with dove.Permanent or matching errors.ErrUnsupported make a
+	// dead letter at once.
+	MaxAttempts int
+	// DeadLetter receives dead letters, under DeadLetterTopic, with the
+	// dove-error, dove-error-code (when the error carries an errs code),
+	// dove-original-topic and dove-attempt headers that dove.Consumer sets. Nil keeps a dead letter in the table, with its dead
+	// column set and its error in last_error, and logs it; cleanup never
+	// removes it. Either way the messages after it are forwarded.
+	DeadLetter dove.Publisher
+	// DeadLetterTopic maps the original topic to a dead-letter topic. Nil appends ".dlq".
+	DeadLetterTopic func(topic string) string
 	// Claimer optionally elects one replica to perform each hourly cleanup.
 	Claimer tick.Claimer
-	// Logger receives scheduler errors. Nil selects slog.Default.
+	// Logger receives scheduler errors and dead letters. Nil selects slog.Default.
 	Logger *slog.Logger
 }
 
@@ -40,8 +67,24 @@ type Relay struct {
 	setupErr  error
 }
 
-// Relay constructs a single-use endpoint. A crash after publication and
-// before the forwarding transaction commits can cause redelivery.
+// Relay constructs a single-use endpoint.
+//
+// A relay claims a lane in a short transaction, writing a lease on the lane
+// row, publishes outside any transaction, then marks the results and clears
+// the lease in a second short transaction. Business transactions therefore
+// wait for a relay only during those two transactions, never during
+// publication. Replicas forward different lanes at the same time, and one
+// lane at most by one relay at a time, keeping the order within a key.
+// Messages without a key have no order and are spread over their own lanes.
+//
+// Delivery is at least once. A crash after publication and before the
+// second transaction commits, or a lane taken over after its lease expired,
+// can publish the same message ID again. A failed second transaction, such as
+// on a dropped database connection, is tried twice more; if it still fails,
+// the lane waits for its lease to expire, and the relay that takes it over
+// publishes again the messages that were published but not marked. When a key's message fails, only
+// that key's later messages wait, for a growing delay; the other keys of the
+// lane go on, and the messages already published are marked as forwarded.
 func (o *Outbox) Relay(pub dove.Publisher, cfg RelayConfig) *Relay {
 	if cfg.Interval == 0 {
 		cfg.Interval = 500 * time.Millisecond
@@ -52,9 +95,22 @@ func (o *Outbox) Relay(pub dove.Publisher, cfg RelayConfig) *Relay {
 	if cfg.BatchSize == 0 {
 		cfg.BatchSize = 100
 	}
+	if cfg.Lease == 0 {
+		cfg.Lease = 30 * time.Second
+	}
+	if cfg.DeadLetterTopic == nil {
+		cfg.DeadLetterTopic = func(topic string) string { return topic + ".dlq" }
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
 	r := &Relay{box: o, pub: pub, cfg: cfg}
-	if pub == nil || cfg.Interval < 0 || cfg.Retention < 0 || cfg.BatchSize < 0 {
+	if pub == nil || cfg.Interval < 0 || cfg.Retention < 0 || cfg.BatchSize < 0 || cfg.Lease < 0 || cfg.MaxAttempts < 0 {
 		r.setupErr = errors.New("outbox: invalid relay configuration")
+		return r
+	}
+	if err := cfg.Retry.Validate(); err != nil {
+		r.setupErr = fmt.Errorf("outbox: invalid relay configuration: %w", err)
 		return r
 	}
 	r.scheduler.Logger = cfg.Logger
@@ -73,7 +129,7 @@ func (r *Relay) Start(ctx context.Context) error {
 	return r.scheduler.Start(ctx)
 }
 
-// Shutdown stops polling and drains any active forwarding transaction within ctx.
+// Shutdown stops polling and drains any active forwarding within ctx.
 func (r *Relay) Shutdown(ctx context.Context) error { return r.scheduler.Shutdown(ctx) }
 
 // Close immediately cancels the relay and waits for its jobs to finish.
@@ -82,16 +138,47 @@ func (r *Relay) Close() error { return r.scheduler.Close() }
 // Wait blocks until the relay stops and all running jobs have exited.
 func (r *Relay) Wait() error { return r.scheduler.Wait() }
 
+// maxBackoff caps the wait between failed polls when Retry.MaxDelay is zero.
+const maxBackoff = 5 * time.Minute
+
+// settleTimeout bounds each transaction that records a lane's results, which
+// runs even when the relay is stopping so that published rows are marked.
+const settleTimeout = 5 * time.Second
+
+// settleRetry tries a failed settlement again a few times, such as after a
+// dropped connection, before leaving the lane to expire with its lease.
+var settleRetry = resil.Retry{Attempts: 3, Delay: 100 * time.Millisecond, Retryable: func(err error) bool { return !errors.Is(err, errLeaseLost) }}
+
+// errLeaseLost reports a settlement that committed after the lane's lease
+// had passed to another relay.
+var errLeaseLost = errors.New("outbox: lane lease expired during publication; another relay may have published the same messages")
+
+// maxError bounds the bytes of an error message stored in last_error.
+const maxError = 1024
+
 type record struct {
-	seq     int64
-	message dove.Message
+	seq      int64
+	lane     int
+	group    string
+	attempts int
+	data     []byte
+}
+
+// outcome is what a relay learned about one row while it held the lane.
+type outcome struct {
+	seq      int64
+	attempts int
+	err      error
+	// forwarded rows went to the publisher or to DeadLetter, dead rows stay
+	// in the table, and the other failed rows wait until retry.
+	forwarded, dead bool
+	retry           time.Time
 }
 
 func (r *Relay) poll(ctx context.Context) error {
-	// Discover candidate lanes without locking them. A locking ORDER BY over
-	// every lane can lock far more rows than LIMIT on MySQL. Acquire just the
-	// selected lane by its primary key inside the forwarding transaction.
-	query := "SELECT lane FROM " + r.box.table + " WHERE sent IS NULL GROUP BY lane ORDER BY MIN(seq)"
+	// Discover candidate lanes without locking them. Claim each one by its
+	// primary key afterwards.
+	query := "SELECT lane FROM " + r.box.table + " WHERE sent IS NULL AND dead IS NULL GROUP BY lane ORDER BY MIN(seq)"
 	rows, err := r.box.db.QueryContext(ctx, query)
 	if err != nil {
 		return err
@@ -112,14 +199,13 @@ func (r *Relay) poll(ctx context.Context) error {
 	var failures []error
 	for _, lane := range lanes {
 		n, err := r.forwardLane(ctx, lane, remaining)
+		remaining -= n
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			failures = append(failures, fmt.Errorf("outbox: lane %d: %w", lane, err))
-			continue
 		}
-		remaining -= n
 		if remaining == 0 {
 			break
 		}
@@ -127,7 +213,47 @@ func (r *Relay) poll(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
+// forwardLane claims lane, publishes up to limit of its rows and records the
+// results. It returns the number of rows it forwarded or made dead letters.
 func (r *Relay) forwardLane(ctx context.Context, lane, limit int) (int, error) {
+	owner, _ := envelope.Stamp("", time.Time{})
+	claimed := time.Now()
+	batch, err := r.claim(ctx, lane, limit, owner, claimed)
+	if err != nil || len(batch) == 0 {
+		return 0, err
+	}
+	// Publish before the lease can expire, leaving the rest of it as a
+	// margin for clocks and for the settling transaction.
+	pubCtx, cancel := context.WithDeadline(ctx, claimed.Add(r.cfg.Lease/2))
+	defer cancel()
+	results, failures := r.publish(pubCtx, batch)
+	done := 0
+	for _, res := range results {
+		if res.forwarded || res.dead {
+			done++
+		}
+	}
+	// Settle even when the relay is stopping, each attempt within its own
+	// time limit.
+	err = settleRetry.Do(context.WithoutCancel(ctx), func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, settleTimeout)
+		defer cancel()
+		return r.settle(ctx, lane, owner, results)
+	})
+	if err != nil {
+		return done, err
+	}
+	if err := ctx.Err(); err != nil {
+		return done, err
+	}
+	return done, errors.Join(failures...)
+}
+
+// claim leases lane to owner and reads its next rows, skipping the keys that
+// wait for a retry. It returns no rows when another relay holds the lease,
+// or when business transactions keep the lane locked for longer than the
+// larger of Interval and one second.
+func (r *Relay) claim(ctx context.Context, lane, limit int, owner string, now time.Time) ([]record, error) {
 	o := r.box
 	var opts *sql.TxOptions
 	if o.dialect != SQLite {
@@ -135,63 +261,212 @@ func (r *Relay) forwardLane(ctx context.Context, lane, limit int) (int, error) {
 	}
 	tx, err := o.db.BeginTx(ctx, opts)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer tx.Rollback()
-	if o.dialect == SQLite {
-		// A SQLite write transaction is a single-active lease. It spans the
-		// publication, and rolls back automatically if the process exits.
-		_, err = tx.ExecContext(ctx, "UPDATE "+o.table+"_lanes SET lane=lane WHERE lane=-1")
-	} else {
-		query := "SELECT lane FROM " + o.table + "_lanes WHERE lane=? FOR UPDATE SKIP LOCKED"
-		err = tx.QueryRowContext(ctx, o.bind(query), lane).Scan(&lane)
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, nil
+	// Waiting for the lane lock queues the relay behind the business
+	// transactions writing to the lane, so that a busy lane is still
+	// claimed. Holding it, the relay sees every row committed ahead of it,
+	// and no lower sequence number can commit later.
+	lockCtx, cancel := context.WithTimeout(ctx, max(r.cfg.Interval, time.Second))
+	defer cancel()
+	if _, err := tx.ExecContext(lockCtx, o.lockLane(), lane); err != nil {
+		if lockCtx.Err() != nil && ctx.Err() == nil {
+			return nil, nil
 		}
+		return nil, err
 	}
+	nanos := now.UnixNano()
+	result, err := tx.ExecContext(ctx, o.bind("UPDATE "+o.table+"_lanes SET owner=?, expires=? WHERE lane=? AND expires<=?"), owner, now.Add(r.cfg.Lease).UnixNano(), lane, nanos)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	query := "SELECT seq,envelope FROM " + o.table + " WHERE lane=? AND sent IS NULL ORDER BY seq LIMIT ?"
-	rows, err := tx.QueryContext(ctx, o.bind(query), lane, limit)
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return nil, err
+	}
+	// A key waits while its first pending row waits for a retry; the rows of
+	// other keys fill the batch.
+	query := "SELECT seq,key_hash,attempts,envelope FROM " + o.table + " WHERE lane=? AND sent IS NULL AND dead IS NULL AND key_hash NOT IN (" +
+		"SELECT key_hash FROM " + o.table + " WHERE lane=? AND sent IS NULL AND dead IS NULL AND retry_at>?) ORDER BY seq LIMIT ?"
+	rows, err := tx.QueryContext(ctx, o.bind(query), lane, lane, nanos, limit)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	batch, err := readRecords(rows)
-	if err != nil {
-		return 0, err
+	if err != nil || len(batch) == 0 {
+		return nil, err
 	}
-	groups := coll.GroupBy(batch, func(x record) string { return x.message.Key })
+	for i := range batch {
+		batch[i].lane = lane
+	}
+	return batch, tx.Commit()
+}
+
+// publish forwards each key's rows in order, the keys in the order of their
+// first rows. A failure holds back the rest of its own key only. It stops at
+// ctx's deadline, leaving the remaining rows untouched.
+func (r *Relay) publish(ctx context.Context, batch []record) ([]outcome, []error) {
+	groups := slices.SortedFunc(maps.Values(coll.GroupBy(batch, func(x record) string { return x.group })),
+		func(a, b []record) int { return cmp.Compare(a[0].seq, b[0].seq) })
+	var results []outcome
+	var failures []error
 	for _, group := range groups {
-		for chunk := range coll.From(group).Chunk(r.cfg.BatchSize) {
-			msgs := coll.Map(chunk, func(x record) dove.Message { return x.message })
-			if err := r.cfg.Retry.Do(ctx, func(ctx context.Context) error { return r.pub.Publish(ctx, msgs...) }); err != nil {
-				return 0, err
+		for _, row := range group {
+			if ctx.Err() != nil {
+				return results, failures
+			}
+			res := r.forward(ctx, row)
+			if res.err != nil && ctx.Err() != nil && context.Cause(ctx) != context.DeadlineExceeded {
+				// The relay is stopping: record nothing about this row.
+				return results, failures
+			}
+			results = append(results, res)
+			if res.err != nil {
+				failures = append(failures, fmt.Errorf("row %d: %w", row.seq, res.err))
+			}
+			if !res.forwarded && !res.dead {
+				break
 			}
 		}
 	}
-	// All rows stay locked through publication. Mark only the selected
-	// sequence range; another transaction may insert other pending rows.
-	if len(batch) > 0 {
-		mark := "UPDATE " + o.table + " SET sent=? WHERE lane=? AND seq<=? AND sent IS NULL"
-		if _, err := tx.ExecContext(ctx, o.bind(mark), time.Now().UnixNano(), lane, batch[len(batch)-1].seq); err != nil {
-			return 0, err
+	return results, failures
+}
+
+// forward publishes one row and decides what becomes of it.
+func (r *Relay) forward(ctx context.Context, row record) outcome {
+	res := outcome{seq: row.seq, attempts: row.attempts + 1}
+	msg, err := decode(row.data)
+	if err != nil {
+		// No publisher can take what cannot be decoded.
+		res.err = fmt.Errorf("outbox: decode row %d: %w", row.seq, err)
+		res.dead = true
+		r.cfg.Logger.ErrorContext(ctx, "outbox: dead letter kept in the table", "seq", row.seq, "lane", row.lane, "err", res.err)
+		return res
+	}
+	res.err = r.cfg.Retry.Do(ctx, func(ctx context.Context) error { return r.pub.Publish(ctx, msg) })
+	if res.err == nil {
+		res.forwarded = true
+		return res
+	}
+	permanent := resil.IsStop(res.err) || errors.Is(res.err, errors.ErrUnsupported)
+	if !permanent && (r.cfg.MaxAttempts == 0 || res.attempts < r.cfg.MaxAttempts) {
+		res.retry = time.Now().Add(r.backoff(res.attempts))
+		return res
+	}
+	log := r.cfg.Logger.With("seq", row.seq, "topic", msg.Topic, "message_id", msg.ID, "attempt", res.attempts, "err", res.err)
+	if r.cfg.DeadLetter == nil {
+		log.ErrorContext(ctx, "outbox: dead letter kept in the table")
+		res.dead = true
+		return res
+	}
+	dl := msg
+	dl.Headers = maps.Clone(msg.Headers)
+	if dl.Headers == nil {
+		dl.Headers = make(map[string]string)
+	}
+	dl.Headers["dove-error"] = res.err.Error()
+	if code, ok := errs.Code.From(res.err); ok {
+		dl.Headers["dove-error-code"] = code
+	}
+	dl.Headers["dove-original-topic"] = msg.Topic
+	dl.Headers["dove-attempt"] = strconv.Itoa(res.attempts)
+	dl.Topic = r.cfg.DeadLetterTopic(msg.Topic)
+	if err := r.cfg.Retry.Do(ctx, func(ctx context.Context) error { return r.cfg.DeadLetter.Publish(ctx, dl) }); err != nil {
+		log.ErrorContext(ctx, "outbox: dead-letter publish failed", "dead_letter_err", err)
+		res.err = errors.Join(res.err, fmt.Errorf("outbox: dead-letter publish: %w", err))
+		res.retry = time.Now().Add(r.backoff(res.attempts))
+		return res
+	}
+	log.WarnContext(ctx, "outbox: message dead-lettered", "dead_letter_topic", dl.Topic)
+	res.forwarded = true
+	return res
+}
+
+func (r *Relay) backoff(attempts int) time.Duration {
+	retry := r.cfg.Retry
+	if retry.MaxDelay == 0 {
+		retry.MaxDelay = maxBackoff
+	}
+	return retry.Backoff(attempts)
+}
+
+// settle records the results of a claim and clears the lease. When the lease
+// was lost, it still marks what was forwarded, so that it is not forwarded
+// again, and leaves the other rows to the relay that holds the lane now.
+func (r *Relay) settle(ctx context.Context, lane int, owner string, results []outcome) error {
+	o := r.box
+	tx, err := o.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, o.bind("UPDATE "+o.table+"_lanes SET owner=NULL, expires=0 WHERE lane=? AND owner=?"), lane, owner)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	owned := n == 1
+	now := time.Now().UnixNano()
+	var sent []any
+	for _, res := range results {
+		var query string
+		var args []any
+		switch {
+		case res.forwarded && res.err == nil:
+			sent = append(sent, res.seq)
+			continue
+		case res.forwarded:
+			query, args = "UPDATE "+o.table+" SET sent=?, attempts=?, last_error=? WHERE seq=? AND sent IS NULL", []any{now, res.attempts, errorText(res.err), res.seq}
+		case !owned:
+			continue
+		case res.dead:
+			query, args = "UPDATE "+o.table+" SET dead=?, attempts=?, retry_at=0, last_error=? WHERE seq=? AND sent IS NULL", []any{now, res.attempts, errorText(res.err), res.seq}
+		default:
+			query, args = "UPDATE "+o.table+" SET attempts=?, retry_at=?, last_error=? WHERE seq=? AND sent IS NULL", []any{res.attempts, res.retry.UnixNano(), errorText(res.err), res.seq}
+		}
+		if _, err := tx.ExecContext(ctx, o.bind(query), args...); err != nil {
+			return err
 		}
 	}
-	return len(batch), tx.Commit()
+	// Mark exactly the published rows, a bounded number per statement.
+	for seqs := range slices.Chunk(sent, markLimit) {
+		mark, args := "UPDATE "+o.table+" SET sent=? WHERE", []any{now, lane}
+		mark += " lane=? AND sent IS NULL AND seq IN (?" + strings.Repeat(",?", len(seqs)-1) + ")"
+		if _, err := tx.ExecContext(ctx, o.bind(mark), append(args, seqs...)...); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if !owned {
+		return errLeaseLost
+	}
+	return nil
 }
+
+func errorText(err error) string {
+	s := err.Error()
+	if len(s) > maxError {
+		s = strings.ToValidUTF8(s[:maxError], "")
+	}
+	return s
+}
+
+// markLimit bounds the sequence numbers that one statement marks, well
+// below the bind parameter limits of SQLite, MySQL and Postgres.
+const markLimit = 500
 
 func readRecords(rows *sql.Rows) ([]record, error) {
 	defer rows.Close()
 	var batch []record
 	for rows.Next() {
 		var row record
-		var data []byte
-		if err := rows.Scan(&row.seq, &data); err != nil {
+		if err := rows.Scan(&row.seq, &row.group, &row.attempts, &row.data); err != nil {
 			return nil, err
-		}
-		if err := json.Unmarshal(data, &row.message); err != nil {
-			return nil, fmt.Errorf("outbox: decode row %d: %w", row.seq, err)
 		}
 		batch = append(batch, row)
 	}
