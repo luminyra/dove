@@ -156,6 +156,12 @@ type Publisher struct{ js jetstream.JetStream }
 // NewPublisher creates a publisher without binding it to one stream.
 func NewPublisher(js jetstream.JetStream) *Publisher { return &Publisher{js: js} }
 
+// System returns "nats", the OpenTelemetry messaging.system of NATS.
+func (p *Publisher) System() string { return "nats" }
+
+// System returns "nats", the OpenTelemetry messaging.system of NATS.
+func (b *broker) System() string { return "nats" }
+
 // Publish sends each message and waits for its stream acknowledgement.
 func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 	if p.js == nil {

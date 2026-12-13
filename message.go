@@ -36,6 +36,25 @@ type Publisher interface {
 	Publish(ctx context.Context, msgs ...Message) error
 }
 
+// SystemPublisher is a Publisher that reports its messaging system, the
+// OpenTelemetry messaging.system value, such as "nats". A decorator of a
+// Publisher, such as one that traces it, should implement it by returning
+// PublisherSystem of the publisher it wraps.
+type SystemPublisher interface {
+	Publisher
+	// System returns the messaging system, or "" when it is unknown.
+	System() string
+}
+
+// PublisherSystem returns the messaging system that p reports through
+// SystemPublisher, or "" when it reports none.
+func PublisherSystem(p Publisher) string {
+	if s, ok := p.(SystemPublisher); ok {
+		return s.System()
+	}
+	return ""
+}
+
 // Broker publishes messages and opens group subscriptions.
 type Broker interface {
 	Publisher

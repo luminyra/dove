@@ -755,3 +755,10 @@ func TestIdlePartitionsBackOff(t *testing.T) {
 		}
 	})
 }
+
+func TestSystem(t *testing.T) {
+	js, cfg := fixture()
+	if dove.PublisherSystem(NewPublisher(js)) != "nats" || dove.PublisherSystem(brokerFor(t, cfg)) != "nats" {
+		t.Fatal("system")
+	}
+}

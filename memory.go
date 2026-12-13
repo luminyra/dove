@@ -78,6 +78,10 @@ func cloneMessage(m Message) Message {
 	return m
 }
 
+// System returns "memory", the messaging system of in-process brokers, as
+// their sources report it.
+func (m *Memory) System() string { return "memory" }
+
 // Publish appends an immutable snapshot of each distinct message to its topic.
 func (m *Memory) Publish(ctx context.Context, msgs ...Message) error {
 	return m.PublishAtomic(ctx, msgs...)

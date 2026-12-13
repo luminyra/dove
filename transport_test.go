@@ -58,3 +58,14 @@ func TestHandlerInfoReachesHandlers(t *testing.T) {
 		}
 	}
 }
+
+func TestPublisherSystem(t *testing.T) {
+	if got := dove.PublisherSystem(dove.NewMemory()); got != "memory" {
+		t.Fatal(got)
+	}
+	if got := dove.PublisherSystem(sourceOnlyPublisher{}); got != "" {
+		t.Fatal(got)
+	}
+}
+
+type sourceOnlyPublisher struct{ dove.Publisher }
