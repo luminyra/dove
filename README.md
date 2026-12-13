@@ -80,24 +80,27 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   subscribe to several topics, and it refuses to point an existing durable at
   another subject. Releases before this one named it after the bare group:
   set `Config.Durable` to the group name to resume that durable where it
-  stopped, or the new durable starts from the beginning of the stream.
-  Publish to partitioned topics with
+  stopped, or the new durable starts from the beginning of the stream. Fetch
+  waits out leader elections and server restarts. A deleted consumer or stream,
+  a permission violation or a closed connection stops the consumer. A failed
+  claim renewal cancels only that partition's handler, leaving its message to
+  be redelivered once the claim expires. Settlements and claim renewals of
+  different receipts run in parallel. Idle partitions are polled less often,
+  down to once a second. Publish to partitioned topics with
   `nats.NewPartitionedPublisher(js, partitions)` or the broker; a plain
   `nats.NewPublisher` sends to the bare topic, which no partitioned source
   reads. `Config.Consumer` adjusts the durable consumers dove creates, such as
   `DeliverPolicy` for a new group. `nats.NewSubscription(cfg, sub)` takes the
   topic, group and durable in a `nats.Subscription`, apart from the connection
   settings, and replaces `NewSource` with the same fields in `Config`.
-  Fetch waits out leader elections and server restarts. A deleted consumer or
-  stream, a permission violation or a closed connection stops the consumer.
-  A failed claim renewal cancels only that partition's handler, leaving its
-  message to be redelivered once the claim expires. Settlements and claim
-  renewals of different receipts run in parallel.
-  Idle partitions are polled less often, down to once a second.
   A message due later waits under `<topic>._dove_due.<id>`, so a stream that
   lists its subjects needs `<topic>._dove_due.*`; a stream covering only the
   `<topic>._mq_due.*` subjects of earlier releases is still scheduled to, and
-  their pending schedules still fire.
+  their pending schedules still fire. Protective rejection counts expire with
+  the stream's `MaxAge`: a source updates its `DOVE_META_<hash>` bucket's TTL
+  when it first rejects a message, and uses the bucket as it is if the server
+  refuses. To set it by hand, run
+  `nats stream edit KV_DOVE_META_<hash> --max-age <MaxAge>`.
   Atomic batches require one stream with `AllowAtomicPublish`. Servers from
   2.12.1 support the message ID header inside a batch. The transport module
   requires `coll` v0.1.1 for batch preparation.

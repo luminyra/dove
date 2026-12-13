@@ -907,6 +907,46 @@ func TestSystem(t *testing.T) {
 	}
 }
 
+// The meta bucket keeps rejection counts as long as the stream keeps
+// messages, without limit markers, which earlier releases could not update
+// away, and an acknowledgement purges without a marker lifetime. A bucket
+// whose configuration the server refuses to update is used as it is.
+func TestMetaBucketTTL(t *testing.T) {
+	js, cfg := fixture()
+	js.stream.cfg.MaxAge = 72 * time.Hour
+	s := sourceFor(t, cfg)
+	m := makeMsg()
+	js.consumers[0].batch = []*batch{incoming(m)}
+	requireOK(t, fetch(t, s, 1)[0].(dove.RejectableDelivery).Reject(t.Context(), 0))
+	if len(js.kvc) != 1 || js.kvc[0].TTL != 72*time.Hour || js.kvc[0].LimitMarkerTTL != 0 {
+		t.Fatalf("%+v", js.kvc)
+	}
+	kv := s.meta.(*fakeKV)
+	m.meta.NumDelivered = 2
+	js.consumers[0].batch = []*batch{incoming(m)}
+	d := fetch(t, s, 1)[0]
+	requireOK(t, d.Ack(t.Context()))
+	if len(kv.data) != 0 || kv.purgeOpts != 0 {
+		t.Fatal("purge", kv.data, kv.purgeOpts)
+	}
+	// A refused update keeps the bucket as it is; no bucket at all fails.
+	js.refuseKV = func(jetstream.KeyValueConfig) bool { return true }
+	s.meta = nil
+	got, err := s.metadata(t.Context(), true)
+	if err != nil || got != kv {
+		t.Fatal(got, err)
+	}
+	clear(js.buckets)
+	s.meta = nil
+	if _, err := s.metadata(t.Context(), true); err == nil {
+		t.Fatal("no bucket")
+	}
+	js.failures["stream"] = fail
+	if _, err := s.metadata(t.Context(), true); !errors.Is(err, fail) {
+		t.Fatal(err)
+	}
+}
+
 // Delayed messages go to the new schedule subjects, or to the old ones on a
 // stream that only has those, as before an upgrade.
 func TestScheduleSubjects(t *testing.T) {

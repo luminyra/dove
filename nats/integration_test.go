@@ -4,6 +4,8 @@ package nats_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -464,5 +466,92 @@ func TestIntegrationNATSLegacyScheduleDelivered(t *testing.T) {
 	}
 	if !seen["legacy"] || !seen["current"] {
 		t.Fatal(seen)
+	}
+}
+
+// The meta bucket expires rejection counts with the stream's MaxAge, without
+// limit markers, so that instances of this and earlier releases can update
+// it in turn during an upgrade.
+func TestIntegrationNATSMetaBucketTTL(t *testing.T) {
+	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.Close)
+	js, err := jetstream.New(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "METATTL", Subjects: []string{"metattl.>"}, MaxAge: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = js.DeleteStream(context.Background(), "METATTL") })
+	// A bucket left by an earlier release, without a TTL, is updated.
+	sum := sha256.Sum256([]byte("7:METATTL"))
+	bucket := "DOVE_META_" + hex.EncodeToString(sum[:])[:16]
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: bucket}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = js.DeleteKeyValue(context.Background(), bucket) })
+	cfg := nats.Config{JS: js, Stream: "METATTL"}
+	sub := nats.Subscription{Topic: "metattl.events", Group: "workers"}
+	s, err := nats.NewSubscription(cfg, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	p := nats.NewPublisher(js)
+	if err := p.Publish(ctx, dove.Message{Topic: sub.Topic, ID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := s.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ds[0].(dove.RejectableDelivery).Reject(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	kv, err := js.KeyValue(ctx, bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := kv.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.TTL() != time.Hour || st.LimitMarkerTTL() != 0 {
+		t.Fatalf("bucket TTL %v, marker TTL %v on %s", st.TTL(), st.LimitMarkerTTL(), conn.ConnectedServerVersion())
+	}
+	ds, err = s.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ds[0].Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// An earlier release's update, without a TTL, is accepted, and so is
+	// this release's again.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: bucket}); err != nil {
+		t.Fatal("earlier release refused:", err)
+	}
+	s2, err := nats.NewSubscription(cfg, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+	if err := p.Publish(ctx, dove.Message{Topic: sub.Topic, ID: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	ds, err = s2.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ds[0].(dove.RejectableDelivery).Reject(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := kv.Status(ctx); err != nil || st.TTL() != time.Hour {
+		t.Fatal("bucket not updated again", err)
 	}
 }

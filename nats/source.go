@@ -495,6 +495,17 @@ func (s *Source) delivery(ctx context.Context, msg jetstream.Msg, lease string, 
 
 // Open the metadata bucket on demand. A conventional retry can read from
 // an existing stream without provisioning KV or changing its durable.
+//
+// The bucket keeps an entry, a message's rejection count, for as long as
+// the stream keeps messages: its TTL is the stream's MaxAge, none when the
+// stream keeps messages for ever. An existing bucket is updated in place.
+// The update changes only the bucket stream's MaxAge and duplicate window,
+// which every supported server accepts in either direction, so instances
+// of this and earlier releases can share the bucket during an upgrade. The
+// bucket has no LimitMarkerTTL for that reason: once a stream allows message
+// TTLs the server refuses to turn them off, which an earlier release's
+// update would do. When the server refuses the update anyway, such as for
+// a bucket configured by hand, the source uses the bucket as it is.
 func (s *Source) metadata(ctx context.Context, create bool) (jetstream.KeyValue, error) {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
@@ -505,17 +516,37 @@ func (s *Source) metadata(ctx context.Context, create bool) (jetstream.KeyValue,
 	var kv jetstream.KeyValue
 	var err error
 	if create {
-		kv, err = s.cfg.JS.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: bucket, Replicas: s.replicas})
+		kv, err = s.provisionMeta(ctx, bucket)
 	} else {
 		kv, err = s.cfg.JS.KeyValue(ctx, bucket)
 		if errors.Is(err, jetstream.ErrBucketNotFound) {
 			return nil, nil
 		}
 	}
-	if err == nil {
-		s.meta = kv
+	if err != nil {
+		return nil, err
 	}
-	return kv, err
+	s.meta = kv
+	return kv, nil
+}
+
+// provisionMeta creates or updates the meta bucket, and opens an existing
+// bucket as it is when the server refuses the update.
+func (s *Source) provisionMeta(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
+	info, err := s.cfg.JS.Stream(ctx, s.cfg.Stream)
+	if err != nil {
+		return nil, err
+	}
+	cfg := jetstream.KeyValueConfig{Bucket: bucket, Replicas: s.replicas, TTL: info.CachedInfo().Config.MaxAge}
+	kv, updateErr := s.cfg.JS.CreateOrUpdateKeyValue(ctx, cfg)
+	if updateErr == nil {
+		return kv, nil
+	}
+	kv, err = s.cfg.JS.KeyValue(ctx, bucket)
+	if err != nil {
+		return nil, errors.Join(updateErr, err)
+	}
+	return kv, nil
 }
 
 // Message returns a snapshot of the event and its application headers.
