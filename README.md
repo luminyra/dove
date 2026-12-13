@@ -81,6 +81,9 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   another subject. Releases before this one named it after the bare group:
   set `Config.Durable` to the group name to resume that durable where it
   stopped, or the new durable starts from the beginning of the stream.
+  `nats.NewSubscription(cfg, sub)` takes the
+  topic, group and durable in a `nats.Subscription`, apart from the connection
+  settings, and replaces `NewSource` with the same fields in `Config`.
   Fetch waits out leader elections and server restarts. A deleted consumer or
   stream, a permission violation or a closed connection stops the consumer.
   A failed claim renewal cancels only that partition's handler, leaving its

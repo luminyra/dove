@@ -50,7 +50,16 @@ type Source struct {
 	onClose func()
 }
 
+// NewSubscription opens the subscription sub on the stream of cfg. It
+// ignores the deprecated Topic, Group and Durable of cfg.
+func NewSubscription(cfg Config, sub Subscription) (*Source, error) {
+	cfg.Topic, cfg.Group, cfg.Durable = sub.Topic, sub.Group, sub.Durable
+	return newSource(cfg, nil, true)
+}
+
 // NewSource opens a subscription using cfg.Topic, cfg.Group and cfg.Durable.
+//
+// Deprecated: Use NewSubscription, which takes them in a Subscription.
 func NewSource(cfg Config) (*Source, error) {
 	return newSource(cfg, nil, true)
 }

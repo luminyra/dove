@@ -7,6 +7,7 @@
 - The new module `github.com/luminyra/dove/smtp`, to be released as `smtp/v0.1.0`, sends email as a `dove.Publisher`, such as an outbox relay's: `Message` encodes a plain-text `Mail` keyed by its recipient, `New` checks a `Config` with conf and YAML tags, whose `Validate` names each bad field with veto, and messages the server refuses for good are logged and dropped while other failures are retried. `smtp/smtptest` runs an SMTP server for tests. It is a module of its own, so dove itself does not depend on veto.
 - `outbox.TxPublisher` stages messages in the transaction that a function finds in the publishing context, such as cask's `DB.TxOf`.
 - `nats.Config.Durable` names the durable of an unpartitioned `NewSource`.
+- `nats.NewSubscription(cfg, nats.Subscription{Topic, Group, Durable})` opens a source with the connection settings of a `Config` and the subscription settings apart, so that one `Config` serves every subscription of a service. `Subscription` has the same YAML, JSON and environment tags as the fields it replaces. `NewSource` and `Config.Topic`, `Group` and `Durable` keep working (see Deprecated).
 - `dove.SystemPublisher` and `dove.PublisherSystem(p)` name the messaging system behind a publisher, for telemetry such as obs/oteldove. `Memory.System()` returns `"memory"`; the NATS publisher, partitioned publisher and broker return `"nats"`. Wrappers should return the system of the publisher they wrap. The outbox staging publisher wraps none and has no system.
 - `dove.RevocableDelivery`, a public optional interface for deliveries that the broker can withdraw, replaces the internal ownership convention; NATS deliveries implement it, and the consumer still recognizes the convention of transports built against earlier releases, such as nats/v0.1.0. `dove.DedupOwner(ctx)` returns the lease owner, so that a `DedupStore` of your own can fence stale handlers as the built-in ones do. `DedupConfig.Group` may be empty to use the group in `HandlerInfo`.
 - `dovetest.Run` checks that a closed source reports `io.ErrClosedPipe`, which tells a consumer to stop. The `Source` documentation states the requirement.
@@ -20,6 +21,10 @@
 - A protective rejection waits `Backoff` of the delivery's rejections, at most 30 seconds, and a failure `Backoff` of its failures, without the rejections. Before, both used the attempt number, so after a long-open circuit a message could wait hours. `Start` checks `Backoff` with `resil.Retry.Validate`.
 - `ErrInFlight` and `ErrUnsupported` are sentinels without the stack and time of package initialization; errors that wrap them record where they were returned. This needs errs with `errs.Sentinel`.
 - Partitioned NATS sources poll idle partitions less often, doubling the wait up to one second, instead of claiming, pulling and releasing every partition every 50 milliseconds.
+
+### Deprecated
+
+- `nats.NewSource` and `nats.Config.Topic`, `Group` and `Durable`: use `nats.NewSubscription` with a `nats.Subscription`. They keep working; `NewSubscription` overrides them with the subscription's fields.
 
 ### Fixed
 

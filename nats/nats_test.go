@@ -870,3 +870,19 @@ func TestSystem(t *testing.T) {
 		t.Fatal("system")
 	}
 }
+
+// NewSubscription takes the subscription apart from the stream settings and
+// ignores the deprecated fields, which NewSource still reads.
+func TestNewSubscription(t *testing.T) {
+	js, cfg := fixture()
+	cfg.Topic, cfg.Group, cfg.Durable = "ignored", "ignored", "ignored"
+	s, err := NewSubscription(cfg, Subscription{Topic: "orders.created", Group: "billing", Durable: "billing"})
+	requireOK(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	if got := js.cc[0]; got.Durable != "billing" || got.FilterSubject != "orders.created" || s.Describe().Group != "billing" {
+		t.Fatalf("%+v %+v", got, s.Describe())
+	}
+	if _, err := NewSubscription(cfg, Subscription{Topic: "orders.created"}); err == nil {
+		t.Fatal("missing group")
+	}
+}

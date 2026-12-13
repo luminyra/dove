@@ -23,19 +23,27 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// Config selects the existing stream, durable group and optional key partitions.
+// Config selects the existing stream, its connection and optional key
+// partitions, settings shared by a Broker and its sources. NewSubscription
+// takes what one subscription consumes separately, in a Subscription.
 type Config struct {
 	// JS is the application's JetStream connection. The caller owns it.
 	JS jetstream.JetStream `json:"-"`
 	// Stream contains the destination subjects and any scheduling subjects.
 	Stream string `json:"stream" env:"NATS_STREAM"`
 	// Topic is the logical destination for NewSource.
+	//
+	// Deprecated: Use Subscription.Topic with NewSubscription.
 	Topic string `json:"topic" env:"NATS_TOPIC"`
 	// Group identifies the durable subscriber group for NewSource.
+	//
+	// Deprecated: Use Subscription.Group with NewSubscription.
 	Group string `json:"group" env:"NATS_GROUP"`
 	// Durable names the JetStream consumer of an unpartitioned NewSource.
 	// Empty derives a name from Group and Topic, such as
 	// payments_orders-created_1a2b3c4d. NewBroker ignores it.
+	//
+	// Deprecated: Use Subscription.Durable with NewSubscription.
 	Durable string `json:"durable" env:"NATS_DURABLE"`
 	// Timeout bounds setup and internal requests. Zero selects five seconds.
 	Timeout time.Duration `json:"timeout" env:"NATS_TIMEOUT" default:"5s"`
@@ -43,6 +51,20 @@ type Config struct {
 	AckWait time.Duration `json:"ack_wait" env:"NATS_ACK_WAIT"`
 	// Partitions routes keys across this many numbered subjects. Zero uses the original subject.
 	Partitions int `json:"partitions" env:"NATS_PARTITIONS"`
+}
+
+// Subscription selects what one source consumes: a topic, as its durable
+// group, and optionally the name of its durable.
+type Subscription struct {
+	// Topic is the logical destination.
+	Topic string `json:"topic" env:"NATS_TOPIC"`
+	// Group identifies the durable subscriber group.
+	Group string `json:"group" env:"NATS_GROUP"`
+	// Durable names the JetStream consumer of an unpartitioned subscription.
+	// Empty derives a name from Group and Topic, such as
+	// payments_orders-created_1a2b3c4d. Set it to the bare group name to
+	// keep the position of a durable created before that default.
+	Durable string `json:"durable" env:"NATS_DURABLE"`
 }
 
 func (cfg *Config) validate() error {
