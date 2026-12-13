@@ -11,23 +11,56 @@ var Revoked = errors.New("dove: delivery ownership revoked")
 
 // Claim describes the lifetime of a transport assignment.
 // Abandon releases local processing state without committing a broker offset.
+//
+// Deliveries implement dove.RevocableDelivery instead. Claim remains for
+// transports built against earlier releases, which implement
+// OwnershipClaim() Claim.
 type Claim struct {
 	Context context.Context
 	Abandon func(context.Context) error
 }
 
-func claimOf(d any) Claim {
-	if owned, ok := d.(interface{ OwnershipClaim() Claim }); ok {
-		return owned.OwnershipClaim()
+// revocable is the method set of dove.RevocableDelivery beyond Delivery.
+type revocable interface {
+	Revoked() <-chan struct{}
+	Abandon(context.Context) error
+}
+
+// claim is a delivery's assignment: done closes when it is withdrawn.
+type claim struct {
+	done    <-chan struct{}
+	abandon func(context.Context) error
+}
+
+func claimOf(d any) claim {
+	switch owned := d.(type) {
+	case revocable:
+		return claim{owned.Revoked(), owned.Abandon}
+	case interface{ OwnershipClaim() Claim }:
+		if c := owned.OwnershipClaim(); c.Context != nil {
+			return claim{c.Context.Done(), c.Abandon}
+		}
 	}
-	return Claim{}
+	return claim{}
+}
+
+func (c claim) withdrawn() bool {
+	if c.done == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // Abandon releases a withdrawn receipt after the handler has stopped.
 func Abandon(ctx context.Context, d any) (bool, error) {
-	claim := claimOf(d)
-	if claim.Context != nil && claim.Context.Err() != nil && claim.Abandon != nil {
-		return true, claim.Abandon(ctx)
+	c := claimOf(d)
+	if c.withdrawn() && c.abandon != nil {
+		return true, c.abandon(ctx)
 	}
 	return false, nil
 }
@@ -36,28 +69,33 @@ func Abandon(ctx context.Context, d any) (bool, error) {
 func Context[T any](parent context.Context, ds ...T) (context.Context, context.CancelFunc) {
 	ctx := parent
 	var cancel context.CancelCauseFunc
-	var stops []func() bool
+	var stop chan struct{}
 	for _, d := range ds {
-		claim := claimOf(d)
-		if claim.Context == nil {
+		c := claimOf(d)
+		if c.done == nil {
 			continue
 		}
 		if cancel == nil {
 			ctx, cancel = context.WithCancelCause(parent)
+			stop = make(chan struct{})
 		}
-		if claim.Context.Err() != nil {
+		if c.withdrawn() {
 			cancel(Revoked)
 			break
 		}
-		stops = append(stops, context.AfterFunc(claim.Context, func() { cancel(Revoked) }))
+		go func() {
+			select {
+			case <-c.done:
+				cancel(Revoked)
+			case <-stop:
+			}
+		}()
 	}
 	if cancel == nil {
 		return parent, func() {}
 	}
 	return ctx, func() {
-		for _, stop := range stops {
-			stop()
-		}
+		close(stop)
 		cancel(nil)
 	}
 }

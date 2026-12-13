@@ -92,6 +92,21 @@ type RejectableDelivery interface {
 	Reject(ctx context.Context, delay time.Duration) error
 }
 
+// RevocableDelivery is a delivery that its broker can withdraw before it is
+// settled, such as when the replica loses the partition lease that the
+// delivery depends on. A Consumer cancels the handler's context when Revoked
+// is closed and, once the handler has returned, calls Abandon instead of Ack
+// or Nack, since another replica may already own the message. A wrapper of
+// a Delivery should implement RevocableDelivery when the wrapped one does.
+type RevocableDelivery interface {
+	Delivery
+	// Revoked returns a channel that is closed when the broker withdraws the
+	// delivery, or nil when it never will.
+	Revoked() <-chan struct{}
+	// Abandon drops the local state of a withdrawn delivery without settling it.
+	Abandon(ctx context.Context) error
+}
+
 // SourceInfo identifies the subscription that supplies deliveries.
 type SourceInfo struct {
 	// System is the backend's OpenTelemetry messaging.system value.

@@ -14,7 +14,6 @@ import (
 
 	"github.com/luminyra/dove"
 	"github.com/luminyra/dove/internal/envelope"
-	"github.com/luminyra/dove/internal/ownership"
 	natsgo "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -464,13 +463,13 @@ func (d *delivery) Attempt() int { return int(d.info.NumDelivered) }
 // Rejected reports protective rejections for this durable group before this delivery.
 func (d *delivery) Rejected() int { return d.meta.Rejected }
 
-// OwnershipClaim binds processing on partitioned subscriptions to the
-// receipt's partition lease.
-func (d *delivery) OwnershipClaim() ownership.Claim {
-	if d.claim != nil {
-		return ownership.Claim{Context: d.claim, Abandon: d.abandon}
+// Revoked is closed when a partitioned receipt loses its lease or the source
+// closes. It is nil on unpartitioned subscriptions.
+func (d *delivery) Revoked() <-chan struct{} {
+	if d.claim == nil {
+		return nil
 	}
-	return ownership.Claim{}
+	return d.claim.Done()
 }
 
 // As exposes the native JetStream message.
@@ -481,6 +480,19 @@ func (d *delivery) As(target any) bool {
 	}
 	*p = d.raw
 	return true
+}
+
+// Abandon drops only local state. After revocation the new owner controls
+// the durable and its KV claim.
+func (d *delivery) Abandon(context.Context) error {
+	s := d.src
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A voluntary Close owns the negative acknowledgement and lease release.
+	if !errors.Is(context.Cause(s.ctx), io.ErrClosedPipe) {
+		s.forget(d)
+	}
+	return nil
 }
 
 // forget drops a receipt that this source no longer settles. The caller holds s.mu.
@@ -509,19 +521,6 @@ func (d *delivery) revokeLease(err error) {
 	d.src.forget(d)
 	d.src.mu.Unlock()
 	d.revoke(err)
-}
-
-// abandon drops only local state. After revocation the new owner controls
-// the durable and its KV claim.
-func (d *delivery) abandon(context.Context) error {
-	s := d.src
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// A voluntary Close owns the negative acknowledgement and lease release.
-	if !errors.Is(context.Cause(s.ctx), io.ErrClosedPipe) {
-		s.forget(d)
-	}
-	return nil
 }
 
 type settlement int

@@ -96,3 +96,37 @@ func TestOwnershipWithdrawnAtSettlement(t *testing.T) {
 		t.Fatal("lost unsupported settlement error")
 	}
 }
+
+type revocableReceipt struct {
+	deliveryStub
+	revoked   chan struct{}
+	abandoned int
+}
+
+func (r *revocableReceipt) Revoked() <-chan struct{} { return r.revoked }
+func (r *revocableReceipt) Abandon(context.Context) error {
+	r.abandoned++
+	return nil
+}
+
+// A RevocableDelivery withdrawn while its handler runs cancels the handler
+// and is abandoned, neither acknowledged nor redelivered.
+func TestRevocableDeliveryIsAbandoned(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &revocableReceipt{revoked: make(chan struct{})}
+		c := NewConsumer(nil, func(ctx context.Context, _ Message) error {
+			close(d.revoked)
+			<-ctx.Done()
+			return ctx.Err()
+		}, ConsumerConfig{HandlerTimeout: time.Hour})
+		if err := c.process(t.Context(), d); err != nil || d.abandoned != 1 || d.acks != 0 || d.nacks != 0 {
+			t.Fatal(err, d.abandoned, d.acks, d.nacks)
+		}
+		// A delivery that is never withdrawn settles as usual.
+		live := &revocableReceipt{}
+		c = NewConsumer(nil, func(context.Context, Message) error { return nil }, ConsumerConfig{})
+		if err := c.process(t.Context(), live); err != nil || live.acks != 1 || live.abandoned != 0 {
+			t.Fatal(err, live.acks, live.abandoned)
+		}
+	})
+}

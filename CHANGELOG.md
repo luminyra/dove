@@ -6,6 +6,7 @@
 
 - The new module `github.com/luminyra/dove/smtp`, to be released as `smtp/v0.1.0`, sends email as a `dove.Publisher`, such as an outbox relay's: `Message` encodes a plain-text `Mail` keyed by its recipient, `New` checks a `Config` with conf and YAML tags, whose `Validate` names each bad field with veto, and messages the server refuses for good are logged and dropped while other failures are retried. `smtp/smtptest` runs an SMTP server for tests. It is a module of its own, so dove itself does not depend on veto.
 - `outbox.TxPublisher` stages messages in the transaction that a function finds in the publishing context, such as cask's `DB.TxOf`.
+- `dove.RevocableDelivery`, a public optional interface for deliveries that the broker can withdraw, replaces the internal ownership convention; NATS deliveries implement it, and the consumer still recognizes the convention of transports built against earlier releases, such as nats/v0.1.0.
 - `dovetest.Run` checks that a closed source reports `io.ErrClosedPipe`, which tells a consumer to stop. The `Source` documentation states the requirement.
 
 ### Changed
