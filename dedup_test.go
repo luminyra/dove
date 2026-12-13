@@ -9,6 +9,7 @@ import (
 
 	"github.com/luminyra/dove/internal/lease"
 	"github.com/luminyra/errs"
+	"github.com/luminyra/resil"
 )
 
 func TestDedupWindows(t *testing.T) {
@@ -142,5 +143,119 @@ func TestDedupFailures(t *testing.T) {
 	}()
 	if err := Dedup(s, cfg)(ok)(t.Context(), msg); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDedupSettlesAfterHandlerContextEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := NewMemoryDedup(2)
+		cfg := DedupConfig{Group: "g"}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		slow := Dedup(s, cfg)(func(ctx context.Context, _ Message) error { <-ctx.Done(); return ctx.Err() })
+		if err := slow(ctx, Message{ID: "slow"}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		// The timed-out attempt released its lease for the next delivery.
+		if done, err := s.Claim(t.Context(), lease.Key("g", "slow"), time.Minute); done || err != nil {
+			t.Fatal(done, err)
+		}
+		ctx, cancel = context.WithCancel(t.Context())
+		late := Dedup(s, cfg)(func(context.Context, Message) error { cancel(); return nil })
+		if err := late(ctx, Message{ID: "late"}); err != nil {
+			t.Fatal(err)
+		}
+		if done, err := s.Claim(t.Context(), lease.Key("g", "late"), time.Minute); !done || err != nil {
+			t.Fatal(done, err)
+		}
+	})
+}
+
+func TestConsumerRetriesDedupAfterHandlerTimeout(t *testing.T) {
+	for _, ordering := range []Ordering{OrderNone, OrderByKey} {
+		synctest.Test(t, func(t *testing.T) {
+			broker := NewMemory()
+			src := testSubscribe(t, broker, "orders", "g")
+			audit := testSubscribe(t, broker, "orders.dlq", "audit")
+			store, _ := NewMemoryDedup(10)
+			var calls int
+			c := NewConsumer(src, func(ctx context.Context, _ Message) error {
+				if calls++; calls == 1 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}, ConsumerConfig{
+				HandlerTimeout: 50 * time.Millisecond, Ordering: ordering, DeadLetter: broker,
+				Middleware: []Middleware{Dedup(store, DedupConfig{Group: "g"})},
+			})
+			if err := c.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			publish(t, broker, Message{Topic: "orders", ID: "m1"})
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if err := c.Shutdown(t.Context()); err != nil || calls != 2 {
+				t.Fatal(calls, err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if ds, err := audit.Fetch(ctx, 1); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("dead-lettered", ds[0].Message())
+			}
+			if ds, err := testSubscribe(t, broker, "orders", "g").Fetch(ctx, 1); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("not acknowledged", ds[0].Message())
+			}
+		})
+	}
+}
+
+func TestInFlightKeepsRetryBudget(t *testing.T) {
+	for _, ordering := range []Ordering{OrderNone, OrderByKey} {
+		for _, batch := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				broker := NewMemory()
+				audit := testSubscribe(t, broker, "orders.dlq", "audit")
+				var times []time.Time
+				failure := func() error {
+					times = append(times, time.Now())
+					if len(times) <= 6 {
+						return ErrInFlight
+					}
+					return nil
+				}
+				cfg := ConsumerConfig{MaxAttempts: 2, Ordering: ordering, DeadLetter: broker, Backoff: resil.Retry{Delay: time.Minute}}
+				src := testSubscribe(t, broker, "orders", "g")
+				c := NewConsumer(src, func(context.Context, Message) error { return failure() }, cfg)
+				if batch {
+					c = NewBatchConsumer(src, func(context.Context, []Message) error {
+						if err := failure(); err != nil {
+							return &BatchError{Failed: map[int]error{0: err}}
+						}
+						return nil
+					}, BatchConfig{ConsumerConfig: cfg, MaxSize: 1})
+				}
+				if err := c.Start(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				publish(t, broker, Message{Topic: "orders", ID: "42"})
+				time.Sleep(10 * time.Minute)
+				synctest.Wait()
+				if err := c.Shutdown(t.Context()); err != nil || len(times) != 7 {
+					t.Fatal(ordering, batch, len(times), err)
+				}
+				// The one-minute Backoff is capped while another holder's lease is live.
+				for i := 1; i < len(times); i++ {
+					if gap := times[i].Sub(times[i-1]); gap != maxRetryDelay {
+						t.Fatalf("redelivery %d after %v", i, gap)
+					}
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if ds, err := audit.Fetch(ctx, 1); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal("dead-lettered", ds[0].Message())
+				}
+			})
+		}
 	}
 }

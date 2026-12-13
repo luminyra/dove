@@ -518,7 +518,7 @@ func TestProtectiveDelayIsBounded(t *testing.T) {
 	}{
 		{"first rejection after many", resil.ErrOpen, 20, 0, true, time.Second, true},
 		{"many rejections", resil.ErrOpen, 20, 19, true, maxRetryDelay, true},
-		{"untracked rejections", resil.ErrOpen, 20, 0, false, maxRetryDelay, false},
+		{"untracked rejections", ErrInFlight, 20, 0, false, maxRetryDelay, false},
 		{"failure after rejections", errors.New("declined"), 3, 2, true, time.Second, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {

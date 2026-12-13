@@ -13,6 +13,7 @@ import (
 )
 
 // ErrInFlight indicates a live deduplication lease and carries the code DOVE_IN_FLIGHT.
+// A Consumer redelivers it as a protective rejection, outside the MaxAttempts budget.
 var ErrInFlight = errs.New("dove: delivery in flight", errs.Code.Attr("DOVE_IN_FLIGHT"))
 
 // DedupStore records processing leases and completed message IDs.
@@ -36,6 +37,9 @@ type DedupConfig struct {
 }
 
 // Dedup skips deliveries completed in Group. It panics for invalid configuration.
+// It calls Complete and Release with the handler's context values, but not its
+// cancellation, for at most five seconds, so a timed-out attempt still
+// releases its lease.
 func Dedup(store DedupStore, cfg DedupConfig) Middleware {
 	if store == nil || cfg.Group == "" || cfg.Lease < 0 || cfg.TTL < 0 {
 		panic("dove: invalid deduplication configuration")
@@ -60,7 +64,9 @@ func Dedup(store DedupStore, cfg DedupConfig) Middleware {
 			completed := false
 			defer func() {
 				if !completed {
-					if err := store.Release(ctx, key); err != nil {
+					settle, cancel := settleContext(ctx)
+					defer cancel()
+					if err := store.Release(settle, key); err != nil {
 						result = errors.Join(result, err)
 					}
 				}
@@ -68,11 +74,23 @@ func Dedup(store DedupStore, cfg DedupConfig) Middleware {
 			if err := next(ctx, msg); err != nil {
 				return err
 			}
-			result = store.Complete(ctx, key, cfg.TTL)
+			settle, cancel := settleContext(ctx)
+			defer cancel()
+			result = store.Complete(settle, key, cfg.TTL)
 			completed = result == nil
 			return result
 		}
 	}
+}
+
+// dedupSettleTimeout bounds Complete and Release after the handler returns.
+const dedupSettleTimeout = 5 * time.Second
+
+// settleContext outlives the handler's cancellation, such as its timeout, so
+// that a failed attempt still releases its lease for the next delivery. It
+// keeps the context values, including the lease owner.
+func settleContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), dedupSettleTimeout)
 }
 
 type claimState struct {

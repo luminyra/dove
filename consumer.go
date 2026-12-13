@@ -25,7 +25,7 @@ var errStopped = errors.New("dove: consumer stopped")
 var errInvalidFetch = errors.New("dove: source returned invalid deliveries")
 
 // maxRetryDelay caps the waits that consume no retry budget: Fetch failures
-// and protective rejections. A smaller Backoff.MaxDelay takes precedence.
+// and live deduplication leases. A smaller Backoff.MaxDelay takes precedence.
 const maxRetryDelay = 30 * time.Second
 
 // Ordering controls how a consumer schedules messages with the same key.
@@ -59,9 +59,9 @@ type ConsumerConfig struct {
 	MaxAttempts int
 	// Backoff determines the redelivery delay after a transient error, by
 	// the number of failed attempts, and the wait after a failed Fetch. A
-	// protective rejection, matching resil.ErrRejected, waits Backoff of the
-	// delivery's rejections instead, and Fetch retries and protective
-	// rejections wait at most 30s.
+	// protective rejection, matching resil.ErrRejected or ErrInFlight, waits
+	// Backoff of the delivery's rejections instead, and Fetch retries and
+	// protective rejections wait at most 30s.
 	Backoff resil.Retry
 	// DeadLetter publishes exhausted or permanent failures. Nil logs and acknowledges them.
 	DeadLetter Publisher
@@ -238,14 +238,14 @@ func (c *Consumer) boundedDelay(attempt int) time.Duration {
 }
 
 // protective reports a failure that should be redelivered without consuming
-// the retry budget: a policy rejection.
+// the retry budget: a policy rejection or another holder's deduplication lease.
 func protective(err error) bool {
-	return errors.Is(err, resil.ErrRejected)
+	return errors.Is(err, resil.ErrRejected) || errors.Is(err, ErrInFlight)
 }
 
 // protectiveDelay is the wait after the given number of consecutive
 // protective rejections. It is bounded, as a rejection is not a failure of
-// the delivery and an open circuit can last long.
+// the delivery and an open circuit or a live lease can last long.
 func (c *Consumer) protectiveDelay(rejections int) time.Duration {
 	return c.boundedDelay(rejections)
 }

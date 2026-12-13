@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- `Dedup` releases or completes its lease even after the handler's context has ended, using the context's values and at most five seconds, so a handler timeout no longer leaves the lease behind. `ErrInFlight` is now a protective rejection like `resil.ErrRejected`: it is redelivered after the backoff, capped at 30 seconds, without counting toward `MaxAttempts`. Before, one timeout under `Dedup` sent the message to the dead-letter topic, or dropped it, without running the handler again.
 - A failed `Ack`, `Nack` or `Reject` is logged and no longer stops the consumer or cancels its other handlers. A failed `Fetch` is retried after `Backoff`, capped at 30 seconds; the consumer stops only when the source is closed (`io.ErrClosedPipe`), reports `ErrUnsupported`, or marks the error with `Permanent`. The same applies to batch consumers.
 - NATS settlements and lease renewals hold only their own receipt's lock during their requests, so a slow acknowledgement no longer holds back the other receipts, the heartbeat and Fetch. A receipt being settled skips that heartbeat.
 - NATS: `Source.Fetch` waits out transient cluster errors, such as no responders, a leadership change, a server shutdown or a timeout, and marks errors that no retry can clear, such as a deleted consumer or stream, with `dove.Permanent`. A failed partition lease claim skips the partition for that pass, and a failed renewal revokes only its own receipt instead of stopping the whole source.
