@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -325,6 +326,23 @@ func TestMigrationFromV010(t *testing.T) {
 	}
 	if strings.Join(ids, ",") != "old-1,old-2,new" {
 		t.Fatal(ids)
+	}
+}
+
+// Plain settings carry configuration tags; settings made in code are
+// excluded from every source.
+func TestConfigTags(t *testing.T) {
+	for _, typ := range []reflect.Type{reflect.TypeFor[Config](), reflect.TypeFor[RelayConfig]()} {
+		for f := range typ.Fields() {
+			env, yaml := f.Tag.Get("env"), f.Tag.Get("yaml")
+			if env == "" || yaml == "" || f.Tag.Get("json") != yaml || (env == "-") != (yaml == "-") {
+				t.Errorf("%s.%s tags %q", typ.Name(), f.Name, f.Tag)
+			}
+		}
+	}
+	var cfg RelayConfig
+	if err := json.Unmarshal([]byte(`{"batch_size":7,"retention":-1,"max_attempts":3}`), &cfg); err != nil || cfg.BatchSize != 7 || cfg.Retention != -1 || cfg.MaxAttempts != 3 {
+		t.Fatal(cfg, err)
 	}
 }
 

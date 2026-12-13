@@ -23,11 +23,13 @@ import (
 )
 
 // RelayConfig controls polling, publication retries, dead letters and retention.
+// The tags of its plain settings let github.com/luminyra/conf and YAML or
+// JSON decoders fill them; the others are set in code.
 type RelayConfig struct {
 	// Interval is the time between polls. Zero selects 500 milliseconds.
-	Interval time.Duration
+	Interval time.Duration `yaml:"interval" json:"interval" env:"INTERVAL" default:"500ms" usage:"time between polls"`
 	// BatchSize limits the number of rows forwarded per poll. Zero selects 100.
-	BatchSize int
+	BatchSize int `yaml:"batch_size" json:"batch_size" env:"BATCH_SIZE" default:"100" usage:"most rows forwarded per poll"`
 	// Retention is the lifetime of a forwarded row. Zero selects 24 hours.
 	// A negative Retention deletes each row as soon as it is forwarded, for
 	// payloads that should not outlive their delivery, such as mail with
@@ -35,34 +37,34 @@ type RelayConfig struct {
 	// sequence number, lane and error. Other dead letters kept in the table
 	// stay.
 	// Deduplication does not depend on forwarded rows.
-	Retention time.Duration
+	Retention time.Duration `yaml:"retention" json:"retention" env:"RETENTION" default:"24h" usage:"how long forwarded rows are kept; negative deletes them at once"`
 	// Retry configures the publication attempts of one poll, and the wait
 	// before a later poll tries a message again: Retry.Backoff of the
 	// message's failed polls, at most Retry.MaxDelay, or five minutes when
 	// MaxDelay is zero.
-	Retry resil.Retry
+	Retry resil.Retry `yaml:"-" json:"-" env:"-"`
 	// Lease is how long a relay holds a lane it forwards. Another relay takes
 	// the lane over once the lease expires, such as after a crash. A relay
 	// stops publishing a lane's messages after half the lease, so set it well
 	// above the clock difference between replicas. Zero selects 30 seconds.
-	Lease time.Duration
+	Lease time.Duration `yaml:"lease" json:"lease" env:"LEASE" default:"30s" usage:"how long a relay holds a lane it forwards"`
 	// MaxAttempts is the number of failed polls after which a message is a
 	// dead letter. Zero retries transient failures without limit. Failures
 	// marked with dove.Permanent or matching errors.ErrUnsupported make a
 	// dead letter at once.
-	MaxAttempts int
+	MaxAttempts int `yaml:"max_attempts" json:"max_attempts" env:"MAX_ATTEMPTS" usage:"failed polls before a dead letter; zero retries without limit"`
 	// DeadLetter receives dead letters, under DeadLetterTopic, with the
 	// dove-error, dove-error-code (when the error carries an errs code),
 	// dove-original-topic and dove-attempt headers that dove.Consumer sets. Nil keeps a dead letter in the table, with its dead
 	// column set and its error in last_error, and logs it; cleanup never
 	// removes it. Either way the messages after it are forwarded.
-	DeadLetter dove.Publisher
+	DeadLetter dove.Publisher `yaml:"-" json:"-" env:"-"`
 	// DeadLetterTopic maps the original topic to a dead-letter topic. Nil appends ".dlq".
-	DeadLetterTopic func(topic string) string
+	DeadLetterTopic func(topic string) string `yaml:"-" json:"-" env:"-"`
 	// Claimer optionally elects one replica to perform each hourly cleanup.
-	Claimer tick.Claimer
+	Claimer tick.Claimer `yaml:"-" json:"-" env:"-"`
 	// Logger receives scheduler errors and dead letters. Nil selects slog.Default.
-	Logger *slog.Logger
+	Logger *slog.Logger `yaml:"-" json:"-" env:"-"`
 }
 
 // Relay forwards committed outbox messages and removes expired records.

@@ -32,11 +32,13 @@ const (
 )
 
 // Config identifies the SQL engine and the table used to stage messages.
+//
+// Its tags let github.com/luminyra/conf and YAML or JSON decoders fill it.
 type Config struct {
 	// Table defaults to dove_outbox. Use the same table prefix when applying Schema.
-	Table string
+	Table string `yaml:"table" json:"table" env:"TABLE" default:"dove_outbox" usage:"outbox table name and prefix of its other tables"`
 	// Dialect must match the connection's SQL engine.
-	Dialect Dialect
+	Dialect Dialect `yaml:"dialect" json:"dialect" env:"DIALECT" required:"true" usage:"SQL engine: postgres, mysql or sqlite"`
 }
 
 // Outbox stores messages and deduplication claims in an application's database.
