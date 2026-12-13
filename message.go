@@ -3,6 +3,7 @@ package dove
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"time"
@@ -155,7 +156,8 @@ func Supports(b Broker, c Capability) bool {
 const Feature errs.Key[string] = "feature"
 
 // ErrUnsupported identifies unavailable broker features and matches errors.ErrUnsupported.
-var ErrUnsupported = errs.Wrap(errors.ErrUnsupported, "dove", errs.Code.Attr("DOVE_UNSUPPORTED"))
+// It carries the code DOVE_UNSUPPORTED and, as a sentinel, no stack trace.
+var ErrUnsupported error = fmt.Errorf("%w: %w", errs.Sentinel("dove", errs.Code.Attr("DOVE_UNSUPPORTED")), errors.ErrUnsupported)
 
 func unsupported(feature string) error {
 	return errs.Wrap(ErrUnsupported, "dove: "+feature, Feature.Attr(feature))

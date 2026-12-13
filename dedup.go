@@ -14,7 +14,7 @@ import (
 
 // ErrInFlight indicates a live deduplication lease and carries the code DOVE_IN_FLIGHT.
 // A Consumer redelivers it as a protective rejection, outside the MaxAttempts budget.
-var ErrInFlight = errs.New("dove: delivery in flight", errs.Code.Attr("DOVE_IN_FLIGHT"))
+var ErrInFlight = errs.Sentinel("dove: delivery in flight", errs.Code.Attr("DOVE_IN_FLIGHT"))
 
 // DedupStore records processing leases and completed message IDs.
 type DedupStore interface {

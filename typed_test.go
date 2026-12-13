@@ -3,6 +3,8 @@ package dove
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/luminyra/codec"
@@ -60,6 +62,24 @@ func TestTypedFormats(t *testing.T) {
 	}
 }
 
+// A payload that does not decode is a permanent failure that keeps the
+// codec's sentinel and code, which a dead letter's dove-error-code carries.
+func TestTypedMalformedPayload(t *testing.T) {
+	type order struct{ ID string }
+	reg, err := codec.NewRegistry(json.Lenient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Typed(reg, func(context.Context, order, Message) error { return nil })
+	for _, payload := range []string{"{", `{"ID":42}`} {
+		err := h(t.Context(), Message{Topic: "orders", Payload: []byte(payload)})
+		code, _ := errs.Code.From(err)
+		if !resil.IsStop(err) || !errors.Is(err, codec.ErrMalformed) || code != "CODEC_MALFORMED" {
+			t.Fatalf("%s: %v (%s)", payload, err, code)
+		}
+	}
+}
+
 func TestHandlerMetadata(t *testing.T) {
 	if got := LogAttrs(t.Context()); got != nil {
 		t.Fatal(got)
@@ -78,5 +98,20 @@ func TestHandlerMetadata(t *testing.T) {
 	feature, _ := Feature.From(err)
 	if !errors.Is(err, errors.ErrUnsupported) || !errors.Is(err, ErrUnsupported) || code != "DOVE_UNSUPPORTED" || feature != "delay" {
 		t.Fatal(err, code, feature)
+	}
+	// Sentinels carry no stack of the package's initialization; an error
+	// wrapping one records where it was returned.
+	for _, sentinel := range []error{ErrUnsupported, ErrInFlight} {
+		if e, ok := errs.From(sentinel); !ok || !e.Time().IsZero() || strings.Contains(fmt.Sprintf("%+v", sentinel), "init") {
+			t.Fatalf("%+v", sentinel)
+		}
+	}
+	e, _ := errs.From(err)
+	var frames []string
+	for f := range e.Stack() {
+		frames = append(frames, f.Function)
+	}
+	if e.Time().IsZero() || !strings.HasSuffix(frames[0], "dove.unsupported") || ErrUnsupported.Error() != "dove: unsupported operation" {
+		t.Fatalf("%+v", err)
 	}
 }

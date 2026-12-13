@@ -53,7 +53,10 @@ func Decode[T any](r *codec.Registry, msg Message) (T, error) {
 	return v, nil
 }
 
-// Typed decodes each payload before calling h. Invalid payloads are permanent failures.
+// Typed decodes each payload before calling h. Invalid payloads are permanent
+// failures: a payload that does not decode matches codec.ErrMalformed, and a
+// target type that the codec cannot decode matches codec.ErrUnsupportedType,
+// whose codes a dead letter's dove-error-code header carries.
 func Typed[T any](r *codec.Registry, h func(context.Context, T, Message) error) Handler {
 	return func(ctx context.Context, msg Message) error {
 		value, err := Decode[T](r, msg)
