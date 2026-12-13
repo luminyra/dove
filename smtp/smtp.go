@@ -16,7 +16,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -67,7 +67,7 @@ type Config struct {
 
 // Validate reports every malformed setting. A missing address or sender is
 // left to the required tags, which github.com/luminyra/conf reports, and to
-// New.
+// New, which reports it with the rest.
 func (cfg Config) Validate() error {
 	return veto.All(
 		veto.Field("addr", cfg.Addr, func(addr string) error {
@@ -118,10 +118,12 @@ type Publisher struct {
 // middleware wraps the delivery of each message, the first outermost, such
 // as tracing it as the consumer of the span that staged it.
 func New(cfg Config, logger *slog.Logger, middleware ...dove.Middleware) (*Publisher, error) {
-	if cfg.Addr == "" || cfg.From == "" {
-		return nil, errors.New("smtp: addr and from are required")
-	}
-	if err := cfg.Validate(); err != nil {
+	err := veto.All(
+		veto.Field("addr", cfg.Addr, veto.Required),
+		veto.Field("from", cfg.From, veto.Required),
+		cfg.Validate(),
+	)
+	if err != nil {
 		return nil, fmt.Errorf("smtp: %w", err)
 	}
 	host, _, _ := net.SplitHostPort(cfg.Addr)

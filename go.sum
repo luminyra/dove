@@ -14,5 +14,3 @@ github.com/luminyra/resil v0.3.1 h1:3XvZt+8OdNj8ps8Mq1fnQ34dDIEFCXSONrGZ91V2ORQ=
 github.com/luminyra/resil v0.3.1/go.mod h1:QpcoS239jgbYIR1rtBwf6rcuhrNIzqvxJSE7gMph3ys=
 github.com/luminyra/rx v0.2.0 h1:PUkiSsavPcYY0k3BKAIb1DWvBIYKa3re4IG575Fhnfw=
 github.com/luminyra/rx v0.2.0/go.mod h1:io2luiLtim/udKTcTXpxUJcDuYg4ZCt66HkvUjUnTqU=
-github.com/luminyra/veto v0.1.0 h1:I+M/RLbhKW+onAO7GYjSxxF2RtIrKs/xRptccg/Fqyw=
-github.com/luminyra/veto v0.1.0/go.mod h1:UxgxH91I5RA71iS5gjl9pBDPM7uspnmg0RaMX8IUkqk=

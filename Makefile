@@ -1,6 +1,6 @@
 GO ?= go
 COVER_MIN ?= 95
-MODULES := . nats outbox
+MODULES := . nats outbox smtp
 export GOWORK := off
 
 .DEFAULT_GOAL := help

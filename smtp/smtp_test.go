@@ -1,10 +1,13 @@
 package smtp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/mail"
 	"strings"
 	"testing"
@@ -170,5 +173,69 @@ func TestCompose(t *testing.T) {
 	}
 	if _, err := msg.Header.Date(); err != nil {
 		t.Errorf("Date: %v", err)
+	}
+}
+
+// scripted serves one connection: it greets, then answers each line the
+// client sends with the next reply, and hangs up when the replies run out.
+func scripted(t *testing.T, greeting string, replies ...string) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if greeting == "" {
+			return
+		}
+		fmt.Fprintf(conn, "%s\r\n", greeting)
+		lines := bufio.NewReader(conn)
+		for _, reply := range replies {
+			if _, err := lines.ReadString('\n'); err != nil {
+				return
+			}
+			fmt.Fprintf(conn, "%s\r\n", reply)
+		}
+	}()
+	return l.Addr().String()
+}
+
+// A failure on the way, before the message is accepted, is returned for the
+// relay to retry, and a 4xx reply is not mistaken for a refusal for good.
+func TestSendFailures(t *testing.T) {
+	for name, tc := range map[string]struct {
+		security Security
+		greeting string
+		replies  []string
+	}{
+		"hang-up before the greeting": {Plaintext, "", nil},
+		"STARTTLS refused":            {StartTLS, "220 hi", []string{"250-hi\r\n250 STARTTLS", "454 TLS not available"}},
+		"MAIL deferred":               {Plaintext, "220 hi", []string{"250 hi", "451 try later"}},
+		"DATA deferred":               {Plaintext, "220 hi", []string{"250 hi", "250 ok", "250 ok", "451 try later"}},
+		"hang-up during DATA":         {Plaintext, "220 hi", []string{"250 hi", "250 ok", "250 ok", "354 go ahead"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			addr := scripted(t, tc.greeting, tc.replies...)
+			p, err := New(Config{Addr: addr, From: "no-reply@example.test", Security: tc.security, Timeout: 5 * time.Second}, slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, _ := Message("mail", Mail{To: "ann@example.test", Subject: "Hi", Text: strings.Repeat("x", 1<<20)})
+			if err := p.Publish(t.Context(), msg); err == nil {
+				t.Fatal("the failure was dropped instead of returned")
+			}
+		})
+	}
+}
+
+func TestMessageRejectsInvalidUTF8(t *testing.T) {
+	if _, err := Message("mail", Mail{To: "ann@example.test", Subject: "\xff"}); err == nil {
+		t.Fatal("invalid UTF-8 was encoded")
 	}
 }

@@ -82,7 +82,7 @@ A crash between broker publication and SQL commit can resend the same ID. For SQ
 
 ## Send email
 
-The `smtp` package turns email into messages and sends them. `smtp.Message(topic, smtp.Mail{...})` encodes a plain-text email keyed by its recipient; stage it in the outbox with the order, and give the relay `smtp.New(cfg, logger)` as its publisher. A message that can never be sent, such as one the server refuses for good with a 5xx reply, is logged and dropped; any other failure leaves it for the relay to retry. `smtp.Config` fills from configuration with the tags of `github.com/luminyra/conf`, and `smtptest.Start` runs an in-process SMTP server for tests.
+The `smtp` module, `github.com/luminyra/dove/smtp`, turns email into messages and sends them. `smtp.Message(topic, smtp.Mail{...})` encodes a plain-text email keyed by its recipient; stage it in the outbox with the order, and give the relay `smtp.New(cfg, logger)` as its publisher. A message that can never be sent, such as one the server refuses for good with a 5xx reply, is logged and dropped; any other failure leaves it for the relay to retry. `smtp.Config` fills from configuration with the tags of `github.com/luminyra/conf`, and `smtptest.Start` runs an in-process SMTP server for tests.
 
 ```go
 msg, err := smtp.Message("shop.email", smtp.Mail{To: email, Subject: "Your order shipped", Text: body})

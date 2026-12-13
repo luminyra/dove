@@ -11,5 +11,4 @@ require (
 	github.com/luminyra/memo v0.1.1
 	github.com/luminyra/resil v0.3.1
 	github.com/luminyra/rx v0.2.0
-	github.com/luminyra/veto v0.1.0
 )
