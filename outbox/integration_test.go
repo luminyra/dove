@@ -11,12 +11,14 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/luminyra/dove"
+	"github.com/luminyra/tick"
 )
 
 type capturePublisher struct {
@@ -218,6 +220,48 @@ func TestIntegrationRelaysAndDedup(t *testing.T) {
 				if count != 1 {
 					t.Fatalf("processed %s %d times", key, count)
 				}
+			}
+			// The Claimer's claims and leases go to one of two racing
+			// replicas, with the conflict handling of each dialect.
+			execRelaySQL(t, o, "DELETE FROM dove_outbox_dedup")
+			soon := time.Now().Add(time.Minute)
+			var claims, holds atomic.Int32
+			var releases [8]func(context.Context) error
+			for i := range releases {
+				wg.Go(func() {
+					c := o.Claimer()
+					if won, err := c.Claim(ctx, "job@1", soon); err != nil {
+						t.Error(err)
+					} else if won {
+						claims.Add(1)
+					}
+					release, ok, err := c.(tick.Holder).Hold(ctx, "job", soon)
+					if err != nil {
+						t.Error(err)
+					} else if ok {
+						holds.Add(1)
+						releases[i] = release
+					}
+				})
+			}
+			wg.Wait()
+			if claims.Load() != 1 || holds.Load() != 1 {
+				t.Fatalf("%d claims, %d holds", claims.Load(), holds.Load())
+			}
+			for _, release := range releases {
+				if release != nil {
+					if err := release(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			execRelaySQL(t, o, "UPDATE dove_outbox_dedup SET expires=1")
+			c := o.Claimer()
+			if won, err := c.Claim(ctx, "job@1", soon); err != nil || !won {
+				t.Fatal("expired claim kept", won, err)
+			}
+			if _, ok, err := c.(tick.Holder).Hold(ctx, "job", soon); err != nil || !ok {
+				t.Fatal("released lease kept", ok, err)
 			}
 		})
 	}
