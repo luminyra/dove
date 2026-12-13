@@ -65,6 +65,9 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   Numbered partition subjects and renewable KV claims keep one replica per
   active key. Configure the same partition count on each replica. The legacy
   unpartitioned `nats.NewSource` resumes the original named durable.
+  Fetch waits out leader elections and server restarts. A deleted consumer or
+  stream, a permission violation or a closed connection stops the consumer.
+  Idle partitions are polled less often, down to once a second.
   Atomic batches require one stream with `AllowAtomicPublish`. Servers from
   2.12.1 support the message ID header inside a batch. The transport module
   requires `coll` v0.1.1 for batch preparation.

@@ -3,6 +3,7 @@ package nats
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -192,11 +193,21 @@ func (b *batch) Error() error                   { return b.err }
 
 type fakeConsumer struct {
 	jetstream.Consumer
+	mu          sync.Mutex // guards batch for tests that fill it during a Fetch
+	info        jetstream.ConsumerInfo
 	batch, wait []*batch
 	err         error
+	errs        []error // returned once each by FetchNoWait before err
 }
 
 func (f *fakeConsumer) FetchNoWait(int) (jetstream.MessageBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.errs) > 0 {
+		err := f.errs[0]
+		f.errs = f.errs[1:]
+		return nil, err
+	}
 	if len(f.batch) == 0 {
 		return incoming(), f.err
 	}
@@ -591,5 +602,100 @@ func TestConcurrentFetchDeadline(t *testing.T) {
 		requireError(t, err, context.DeadlineExceeded)
 		requireOK(t, s.Close())
 		requireError(t, <-original, io.ErrClosedPipe)
+	})
+}
+
+func TestTransientPullErrorsAreWaitedOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		s := sourceFor(t, cfg)
+		noLeader := &jetstream.APIError{Code: 503, ErrorCode: 10008, Description: "JetStream cluster not available"}
+		js.consumers[0].errs = []error{natsgo.ErrNoResponders, jetstream.ErrConsumerLeadershipChanged, jetstream.ErrServerShutdown, natsgo.ErrTimeout, noLeader}
+		m := makeMsg()
+		js.consumers[0].batch = []*batch{incoming(m)}
+		start := time.Now()
+		d := fetch(t, s, 1)[0]
+		// Waits double from 100ms after each consecutive failure.
+		if elapsed := time.Since(start); elapsed != 3100*time.Millisecond {
+			t.Fatal(elapsed)
+		}
+		requireOK(t, d.Ack(t.Context()))
+		js.consumers[0].errs = []error{fmt.Errorf("pull: %w", jetstream.ErrConsumerDeleted)}
+		_, err := s.Fetch(t.Context(), 1)
+		requireError(t, err, jetstream.ErrConsumerDeleted)
+		// A deleted consumer ends a dove.Consumer with the error.
+		js.consumers[0].errs = []error{jetstream.ErrConsumerDeleted}
+		c := dove.NewConsumer(s, func(context.Context, dove.Message) error { return nil }, dove.ConsumerConfig{})
+		requireOK(t, c.Start(t.Context()))
+		requireError(t, c.Wait(), jetstream.ErrConsumerDeleted)
+	})
+}
+
+func TestTransientLeaseErrorsSkipPartition(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		cfg.Partitions = 2
+		s := sourceFor(t, cfg)
+		k := s.leases.(*fakeKV)
+		k.failures["create"] = natsgo.ErrTimeout
+		m := makeMsg()
+		js.consumers[1].batch = []*batch{incoming(m)}
+		got := make(chan []dove.Delivery, 1)
+		go func() { got <- fetch(t, s, 1) }()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		select {
+		case ds := <-got:
+			t.Fatal("fetched without a lease", ds)
+		default:
+		}
+		k.mu.Lock()
+		delete(k.failures, "create")
+		k.mu.Unlock()
+		time.Sleep(maxRetryWait)
+		ds := <-got
+		requireOK(t, ds[0].Ack(t.Context()))
+		// A transient failure on one partition does not hide another's delivery.
+		js.consumers[0].errs = []error{natsgo.ErrNoResponders}
+		js.consumers[1].batch = []*batch{incoming(m)}
+		s.next = 0
+		requireOK(t, fetch(t, s, 2)[0].Ack(t.Context()))
+		if m.ack != 2 {
+			t.Fatal(m.ack)
+		}
+	})
+}
+
+// Passes over idle partitions back off to one a second, and a message is
+// still picked up within a second.
+func TestIdlePartitionsBackOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		cfg.Partitions = 2
+		s := sourceFor(t, cfg)
+		k := s.leases.(*fakeKV)
+		got := make(chan []dove.Delivery, 1)
+		go func() { got <- fetch(t, s, 1) }()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		k.mu.Lock()
+		claims := k.revision
+		k.mu.Unlock()
+		// 1.55s of doubling waits, then one pass a second, two claims each.
+		if claims < 20 || claims > 40 {
+			t.Fatalf("%d lease claims in 10s", claims)
+		}
+		m := makeMsg()
+		c := js.consumers[1]
+		c.mu.Lock()
+		c.batch = []*batch{incoming(m)}
+		c.mu.Unlock()
+		time.Sleep(maxIdleWait)
+		select {
+		case ds := <-got:
+			requireOK(t, ds[0].Ack(t.Context()))
+		default:
+			t.Fatal("message not picked up")
+		}
 	})
 }

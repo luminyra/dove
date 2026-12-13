@@ -15,11 +15,19 @@ import (
 	"github.com/luminyra/dove"
 	"github.com/luminyra/dove/internal/envelope"
 	"github.com/luminyra/dove/internal/ownership"
+	natsgo "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 const leaseTTL = 30 * time.Second
 const scanInterval = 50 * time.Millisecond
+
+// maxIdleWait caps the wait between passes over idle partitions, each of
+// which claims, pulls and releases every partition.
+const maxIdleWait = time.Second
+
+// maxRetryWait caps the wait between pulls that failed transiently.
+const maxRetryWait = 5 * time.Second
 
 // Source pulls messages from durable JetStream consumers. Close releases its
 // local receipts and partition claims while retaining server-side offsets.
@@ -126,7 +134,11 @@ func (s *Source) As(target any) bool {
 	return false
 }
 
-// Fetch waits for one or more deliveries, returning at most max.
+// Fetch waits for one or more deliveries, returning at most max. It waits out
+// transient cluster failures, such as a leader election or a rolling restart.
+// Errors that retrying cannot clear, such as a deleted consumer or stream or
+// a permission violation, are marked with dove.Permanent and stop a
+// dove.Consumer. After Close, Fetch returns io.ErrClosedPipe.
 func (s *Source) Fetch(ctx context.Context, max int) ([]dove.Delivery, error) {
 	if max <= 0 {
 		return nil, errors.New("dove/nats: fetch limit must be positive")
@@ -140,6 +152,9 @@ func (s *Source) Fetch(ctx context.Context, max int) ([]dove.Delivery, error) {
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
 	}
+	// Waits double while partitions stay idle, up to maxIdleWait, and while
+	// pulls fail transiently, up to maxRetryWait.
+	failing, idle := scanInterval, time.Duration(0)
 	for {
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
@@ -147,43 +162,122 @@ func (s *Source) Fetch(ctx context.Context, max int) ([]dove.Delivery, error) {
 		if err := context.Cause(s.ctx); err != nil {
 			return nil, err
 		}
-		if s.leases == nil {
-			ds, err := s.pullBatch(ctx, 0, max, false)
-			if err != nil || len(ds) > 0 {
-				return ds, err
+		ds, err := s.poll(ctx, max)
+		var wait time.Duration
+		switch {
+		case len(ds) > 0:
+			return ds, nil
+		case ctx.Err() != nil:
+			continue // Report the caller's or Close's cause.
+		case err == nil:
+			failing = scanInterval
+			if s.leases == nil {
+				continue // An idle pull already waited for messages.
 			}
-			ds, err = s.pullBatch(ctx, 0, 1, true)
-			if err != nil || len(ds) > 0 {
-				return ds, err
+			idle = min(2*idle, maxIdleWait)
+			if idle == 0 {
+				idle = scanInterval
 			}
+			wait = idle
+		case fatal(err):
+			return nil, dove.Permanent(err)
+		case transient(err):
+			failing = min(2*failing, maxRetryWait)
+			wait = failing
+		default:
+			return nil, err
+		}
+		sleep(ctx, wait)
+	}
+}
+
+func sleep(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+// poll makes one pass over the subscription. A partition that fails
+// transiently is skipped for this pass; its error is returned only when no
+// other partition supplied a delivery.
+func (s *Source) poll(ctx context.Context, max int) ([]dove.Delivery, error) {
+	if s.leases == nil {
+		ds, err := s.pullBatch(ctx, 0, max, false)
+		if err != nil || len(ds) > 0 {
+			return ds, err
+		}
+		return s.pullBatch(ctx, 0, 1, true)
+	}
+	var result []dove.Delivery
+	var skipped error
+	for range s.consumers {
+		i := s.next
+		s.next = (i + 1) % len(s.consumers)
+		ds, err := s.pullBatch(ctx, i, 1, false)
+		if err != nil && !fatal(err) && transient(err) && ctx.Err() == nil {
+			skipped = err
 			continue
 		}
-		var result []dove.Delivery
-		for range s.consumers {
-			i := s.next
-			s.next = (i + 1) % len(s.consumers)
-			ds, err := s.pullBatch(ctx, i, 1, false)
-			if err != nil {
-				for _, d := range result {
-					_ = d.Nack(context.WithoutCancel(ctx), 0)
-				}
-				return nil, err
+		if err != nil {
+			for _, d := range result {
+				_ = d.Nack(context.WithoutCancel(ctx), 0)
 			}
-			result = append(result, ds...)
-			if len(result) == max {
-				break
-			}
+			return nil, err
 		}
-		if len(result) > 0 {
-			return result, nil
-		}
-		timer := time.NewTimer(scanInterval)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
+		result = append(result, ds...)
+		if len(result) == max {
+			break
 		}
 	}
+	if len(result) > 0 {
+		return result, nil
+	}
+	return nil, skipped
+}
+
+// transient reports a failure that a later pull is expected to clear without
+// intervention. In nats.go v1.56.0 these are:
+//   - nats.ErrTimeout and context.DeadlineExceeded: a request or pull timed
+//     out. Fetch checks the caller's own deadline first.
+//   - nats.ErrNoResponders and jetstream.ErrNoStreamResponse: a 503 status,
+//     no server answers for the consumer or stream, as while it has no leader.
+//   - jetstream.ErrConsumerLeadershipChanged and jetstream.ErrServerShutdown:
+//     409 statuses that end a pull request, which can be issued again.
+//   - jetstream.ErrNoHeartbeat: a pull lost contact with its server.
+//   - an API error with status 503, such as "JetStream cluster not available".
+func transient(err error) bool {
+	if apiErr, ok := errors.AsType[*jetstream.APIError](err); ok && apiErr.Code == 503 {
+		return true
+	}
+	for _, target := range []error{
+		natsgo.ErrTimeout, context.DeadlineExceeded, natsgo.ErrNoResponders, jetstream.ErrNoStreamResponse,
+		jetstream.ErrConsumerLeadershipChanged, jetstream.ErrServerShutdown, jetstream.ErrNoHeartbeat,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// fatal reports a failure that no retry can clear: the durable consumer,
+// stream or lease bucket is gone, JetStream is disabled, the request is
+// malformed or not permitted, or the caller closed the connection.
+func fatal(err error) bool {
+	for _, target := range []error{
+		jetstream.ErrConsumerDeleted, jetstream.ErrConsumerNotFound, jetstream.ErrConsumerDoesNotExist,
+		jetstream.ErrStreamNotFound, jetstream.ErrBucketNotFound, jetstream.ErrBadRequest,
+		jetstream.ErrJetStreamNotEnabled, jetstream.ErrJetStreamNotEnabledForAccount,
+		natsgo.ErrPermissionViolation, natsgo.ErrAuthorization, natsgo.ErrConnectionClosed,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Source) pullBatch(ctx context.Context, part, limit int, wait bool) ([]dove.Delivery, error) {
