@@ -346,14 +346,18 @@ func (c *Consumer) handlerContext(ctx context.Context, topic, id string, attempt
 	return context.WithValue(ctx, handlerInfoKey{}, info)
 }
 
+// invoke runs a handler within HandlerTimeout. A handler that returns nil
+// succeeded, even if it overran the timeout, which is logged: treating it as
+// failed would repeat its side effects on every redelivery.
 func (c *Consumer) invoke(ctx context.Context, fn func(context.Context) error) error {
 	return resil.Timeout(c.cfg.HandlerTimeout).Do(ctx, func(hctx context.Context) error {
 		var result error
 		if recovered := errs.Recover(func() { result = fn(hctx) }); recovered != nil {
 			return recovered
 		}
-		if result == nil {
-			return hctx.Err()
+		if result == nil && errors.Is(context.Cause(hctx), resil.ErrTimeout) {
+			c.cfg.Logger.WarnContext(hctx, "handler succeeded after its timeout", "timeout", c.cfg.HandlerTimeout,
+				"topic", c.sourceInfo.Topic, "group", c.sourceInfo.Group)
 		}
 		return result
 	})

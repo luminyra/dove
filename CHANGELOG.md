@@ -10,6 +10,7 @@
 
 ### Changed
 
+- A handler that returns nil after `HandlerTimeout` succeeded and is acknowledged, with a warning; before, each redelivery repeated its side effects until it was dead-lettered.
 - A protective rejection waits `Backoff` of the delivery's rejections, at most 30 seconds, and a failure `Backoff` of its failures, without the rejections. Before, both used the attempt number, so after a long-open circuit a message could wait hours. `Start` checks `Backoff` with `resil.Retry.Validate`.
 - Partitioned NATS sources poll idle partitions less often, doubling the wait up to one second, instead of claiming, pulling and releasing every partition every 50 milliseconds.
 

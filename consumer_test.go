@@ -491,6 +491,25 @@ func TestBatchConsumerSurvivesSettlementFailure(t *testing.T) {
 	}
 }
 
+// A handler that returns nil after its timeout succeeded: acknowledging it
+// avoids repeating its side effects. The overrun is logged.
+func TestHandlerSucceedsAfterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		d := &deliveryStub{msg: Message{Topic: "orders", ID: "1"}, n: 1}
+		c := NewConsumer(nil, func(ctx context.Context, _ Message) error {
+			<-ctx.Done()
+			return nil
+		}, ConsumerConfig{HandlerTimeout: time.Second, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+		if err := c.process(t.Context(), d); err != nil || d.acks != 1 || d.nacks != 0 {
+			t.Fatal(err, d.acks, d.nacks)
+		}
+		if !strings.Contains(logs.String(), "handler succeeded after its timeout") {
+			t.Fatal(logs.String())
+		}
+	})
+}
+
 type rejectableStub struct {
 	deliveryStub
 	rejected, rejects int

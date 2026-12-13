@@ -35,10 +35,11 @@ it. Use `dove.LogAttrs` with an obs log handler to include the topic, message ID
 attempt, group and, when available, `messaging.system`.
 
 Concurrency defaults to one, the handler deadline to 30 seconds, and the
-attempt limit to five. A handler should honor its context. Shutdown stops
-fetching and waits for active handlers. Close cancels them and closes the
-source without waiting for them; `Wait` does. Each handler can extract
-tracing context from the message's Headers.
+attempt limit to five. A handler should honor its context; one that returns
+nil after its deadline still succeeded and is acknowledged, with a warning.
+Shutdown stops fetching and waits for active handlers. Close cancels them and
+closes the source without waiting for them; `Wait` does. Each handler can
+extract tracing context from the message's Headers.
 
 A failed `Ack`, `Nack` or `Reject` is logged with the message ID and the broker
 redelivers the message; the consumer keeps running. A failed `Fetch` is retried
