@@ -16,6 +16,8 @@ import (
 
 // Message is a received email.
 type Message struct {
+	// Hello is the host name the client sent in EHLO or HELO.
+	Hello   string
 	From    string
 	To      []string
 	Subject string
@@ -23,15 +25,18 @@ type Message struct {
 	Text string
 }
 
-// Server speaks just enough SMTP for net/smtp, without TLS or
-// authentication.
+// Server speaks just enough SMTP for net/smtp, without TLS.
 type Server struct {
 	// Addr is host:port.
 	Addr string
 	// Reject makes RCPT TO fail with 550 for these addresses.
 	Reject map[string]bool
+	// Auth makes the server offer PLAIN authentication and accept any
+	// credentials.
+	Auth bool
 
 	mu       sync.Mutex
+	fail     map[string]string
 	messages []Message
 	arrived  chan struct{}
 }
@@ -43,7 +48,7 @@ func Start(t testing.TB) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Addr: l.Addr().String(), Reject: map[string]bool{}, arrived: make(chan struct{}, 100)}
+	s := &Server{Addr: l.Addr().String(), Reject: map[string]bool{}, fail: map[string]string{}, arrived: make(chan struct{}, 100)}
 	t.Cleanup(func() { l.Close() })
 	go func() {
 		for {
@@ -64,6 +69,17 @@ func (s *Server) Messages() []Message {
 	return append([]Message(nil), s.messages...)
 }
 
+// Fail makes the server answer step with reply instead, such as "535 bad
+// credentials" for "AUTH". The steps are "greeting", "EHLO" (which covers
+// HELO), "AUTH", "MAIL", "RCPT", "DATA", "." (the end of the message data)
+// and "QUIT". An empty reply hangs up without answering. A message whose "."
+// step fails is not kept.
+func (s *Server) Fail(step, reply string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fail[step] = reply
+}
+
 // Arrived signals each delivered message.
 func (s *Server) Arrived() <-chan struct{} { return s.arrived }
 
@@ -71,8 +87,27 @@ func (s *Server) serve(conn net.Conn) {
 	defer conn.Close()
 	r := bufio.NewReader(conn)
 	reply := func(line string) { io.WriteString(conn, line+"\r\n") }
-	reply("220 smtptest ready")
-	var from string
+	// failed answers step with its scripted failure, if any, and reports
+	// whether it did and whether the connection is still open.
+	failed := func(step string) (failed, open bool) {
+		s.mu.Lock()
+		line, ok := s.fail[step]
+		s.mu.Unlock()
+		if !ok {
+			return false, true
+		}
+		if line == "" {
+			return true, false
+		}
+		reply(line)
+		return true, true
+	}
+	if failed, open := failed("greeting"); !open {
+		return
+	} else if !failed {
+		reply("220 smtptest ready")
+	}
+	var hello, from string
 	var to []string
 	for {
 		line, err := r.ReadString('\n')
@@ -80,9 +115,26 @@ func (s *Server) serve(conn net.Conn) {
 			return
 		}
 		cmd := strings.ToUpper(strings.TrimSpace(line))
+		verb, _, _ := strings.Cut(cmd, " ")
+		if verb == "HELO" {
+			verb = "EHLO"
+		}
+		if verb == "EHLO" {
+			_, hello, _ = strings.Cut(strings.TrimSpace(line), " ")
+		}
+		if failed, open := failed(verb); !open {
+			return
+		} else if failed {
+			continue
+		}
 		switch {
+		case strings.HasPrefix(cmd, "EHLO") && s.Auth:
+			reply("250-smtptest")
+			reply("250 AUTH PLAIN")
 		case strings.HasPrefix(cmd, "EHLO"), strings.HasPrefix(cmd, "HELO"):
 			reply("250 smtptest")
+		case strings.HasPrefix(cmd, "AUTH") && s.Auth:
+			reply("235 ok")
 		case strings.HasPrefix(cmd, "MAIL FROM:"):
 			from, to = address(line), nil
 			reply("250 ok")
@@ -106,7 +158,12 @@ func (s *Server) serve(conn net.Conn) {
 				}
 				data.WriteString(strings.TrimPrefix(l, "."))
 			}
-			s.keep(from, to, data.String())
+			if failed, open := failed("."); !open {
+				return
+			} else if failed {
+				continue
+			}
+			s.keep(hello, from, to, data.String())
 			reply("250 queued")
 		case cmd == "QUIT":
 			reply("221 bye")
@@ -122,8 +179,8 @@ func address(line string) string {
 	return strings.Trim(strings.TrimSpace(rest), "<>")
 }
 
-func (s *Server) keep(from string, to []string, data string) {
-	m := Message{From: from, To: to}
+func (s *Server) keep(hello, from string, to []string, data string) {
+	m := Message{Hello: hello, From: from, To: to}
 	if msg, err := mail.ReadMessage(strings.NewReader(data)); err == nil {
 		m.Subject, _ = new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject"))
 		body, _ := io.ReadAll(quotedprintable.NewReader(msg.Body))

@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/mail"
+	"net/textproto"
 	"strings"
 	"testing"
 	"time"
@@ -46,14 +48,20 @@ func TestPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = p.Publish(t.Context(),
-		message(t, "1", Mail{To: "ada@example.test", Subject: "Grüße\r\nBcc: evil@example.test", Text: "line one\nline two with a very long tail " + strings.Repeat("x", 100) + "\n"}),
-		dove.Message{ID: "2", Payload: []byte("not json")},
-		message(t, "3", Mail{To: "gone@example.test", Subject: "x", Text: "x"}),
-		message(t, "4", Mail{To: "not an address", Subject: "x", Text: "x"}),
-	)
-	if err != nil {
+	if err := p.Publish(t.Context(), message(t, "1", Mail{To: "ada@example.test", Subject: "Grüße\r\nBcc: evil@example.test", Text: "line one\nline two with a very long tail " + strings.Repeat("x", 100) + "\n"})); err != nil {
 		t.Fatal(err)
+	}
+	for _, msg := range []dove.Message{
+		{ID: "2", Payload: []byte("not json")},
+		message(t, "3", Mail{To: "gone@example.test", Subject: "x", Text: "x"}),
+		// Message refuses a malformed recipient; a row staged before it did
+		// fails for good.
+		{ID: "4", Payload: []byte(`{"to":"not an address","subject":"x","text":"x"}`)},
+	} {
+		err := p.Publish(t.Context(), msg, message(t, "5", Mail{To: "ada@example.test", Subject: "x", Text: "x"}))
+		if !isPermanent(err) || strings.Contains(err.Error(), "@") {
+			t.Fatalf("%s: %v", msg.ID, err)
+		}
 	}
 	got := server.Messages()
 	if len(got) != 1 {
@@ -65,13 +73,13 @@ func TestPublish(t *testing.T) {
 		t.Fatalf("got %+v", m)
 	}
 	out := logs.String()
-	for _, want := range []string{`msg="mail sent" id=1`, `msg="mail dropped: unreadable message" id=2`, `msg="mail refused by the server" id=3 code=550`, `id=4 code=501`} {
+	for _, want := range []string{`msg="mail sent" id=1`, `msg="mail cannot be sent: unreadable message" id=2`, `msg="mail refused by the server" id=3 stage="RCPT TO" code=550`, `id=4 stage="RCPT TO" code=501`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log lacks %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "ada@") {
-		t.Errorf("the log names the recipient:\n%s", out)
+	if strings.Contains(out, "ada@") || strings.Contains(out, "reply=") {
+		t.Errorf("the log names the recipient or quotes the server:\n%s", out)
 	}
 	select {
 	case <-server.Arrived():
@@ -99,6 +107,95 @@ func TestPublishFailuresAreRetried(t *testing.T) {
 	}
 	if len(server.Messages()) != 0 {
 		t.Fatal("a failed delivery arrived")
+	}
+}
+
+// A 5xx reply before RCPT TO says the session or the configuration is at
+// fault, such as rotated credentials, a blocked address or a refused
+// sender, so the mail is kept for a retry instead of dropped.
+func TestSessionRefusalsAreRetried(t *testing.T) {
+	for _, tc := range []struct {
+		stage, reply string
+	}{
+		{"greeting", "554 5.7.1 your address is blocked"},
+		{"EHLO", "550 go away"},
+		{"AUTH", "535 5.7.8 authentication credentials invalid"},
+		{"MAIL", "550 5.7.1 sender refused"},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			server := smtptest.Start(t)
+			server.Auth = true
+			server.Fail(tc.stage, tc.reply)
+			var logs bytes.Buffer
+			p, err := New(Config{Addr: server.Addr, From: "no-reply@example.test", Security: Plaintext, Username: "u", Password: "rotated"},
+				slog.New(slog.NewTextHandler(&logs, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = p.Publish(t.Context(), message(t, "1", Mail{To: "ada@example.test", Subject: "x", Text: "x"}))
+			reply, ok := errors.AsType[*textproto.Error](err)
+			if !ok || !strings.HasPrefix(tc.reply, fmt.Sprint(reply.Code)) {
+				t.Fatalf("err = %v, want the %s reply returned", err, tc.stage)
+			}
+			if strings.Contains(logs.String(), "refused") || len(server.Messages()) != 0 {
+				t.Fatalf("the mail was dropped or sent:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+// A 5xx reply to RCPT TO or DATA refuses this message for good: it is
+// logged with the stage and the code and fails with a permanent error, for
+// the relay to make a dead letter. The server's reply, which may quote the
+// recipient, is logged only at debug level.
+func TestMessageRefusalsFailForGood(t *testing.T) {
+	for _, tc := range []struct {
+		stage, reply, logged string
+	}{
+		{"RCPT", "550 5.1.1 mailbox unavailable", `stage="RCPT TO" code=550 reply="5.1.1 mailbox unavailable"`},
+		{"DATA", "554 5.5.1 no valid recipients", `stage=DATA code=554 reply="5.5.1 no valid recipients"`},
+		{".", "554 5.7.1 message looks like spam", `stage=DATA code=554 reply="5.7.1 message looks like spam"`},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			server := smtptest.Start(t)
+			server.Fail(tc.stage, tc.reply)
+			var logs bytes.Buffer
+			p, err := New(Config{Addr: server.Addr, From: "no-reply@example.test", Security: Plaintext},
+				slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Publish(t.Context(), message(t, "1", Mail{To: "ada@example.test", Subject: "x", Text: "x"})); !isPermanent(err) {
+				t.Fatalf("the refused mail did not fail for good: %v", err)
+			}
+			if want := `level=DEBUG msg="mail refused by the server" id=1 ` + tc.logged; !strings.Contains(logs.String(), want) {
+				t.Errorf("log lacks %q:\n%s", want, logs.String())
+			}
+			warn := tc.logged[:strings.Index(tc.logged, " reply=")]
+			if want := `level=WARN msg="mail refused by the server" id=1 ` + warn + "\n"; !strings.Contains(logs.String(), want) {
+				t.Errorf("log lacks %q:\n%s", want, logs.String())
+			}
+			if len(server.Messages()) != 0 {
+				t.Error("the refused mail arrived")
+			}
+		})
+	}
+}
+
+// Once the server accepts the data the mail is sent: a server that hangs up
+// instead of answering QUIT must not get it again.
+func TestQuitFailureAfterAcceptedData(t *testing.T) {
+	server := smtptest.Start(t)
+	server.Fail("QUIT", "")
+	p, err := New(Config{Addr: server.Addr, From: "no-reply@example.test", Security: Plaintext}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(t.Context(), message(t, "1", Mail{To: "ada@example.test", Subject: "x", Text: "x"})); err != nil {
+		t.Fatalf("an accepted mail was reported as failed: %v", err)
+	}
+	if n := len(server.Messages()); n != 1 {
+		t.Fatalf("%d messages arrived", n)
 	}
 }
 
@@ -238,4 +335,68 @@ func TestMessageRejectsInvalidUTF8(t *testing.T) {
 	if _, err := Message("mail", Mail{To: "ann@example.test", Subject: "\xff"}); err == nil {
 		t.Fatal("invalid UTF-8 was encoded")
 	}
+}
+
+// Handle reports a message that can never be sent as a permanent failure,
+// which a dove.Consumer dead-letters at once, and other failures as they are.
+func TestHandle(t *testing.T) {
+	server := smtptest.Start(t)
+	server.Reject["gone@example.test"] = true
+	p, err := New(Config{Addr: server.Addr, From: "no-reply@example.test", Security: Plaintext}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Handle(t.Context(), message(t, "1", Mail{To: "ada@example.test", Subject: "x", Text: "x"})); err != nil {
+		t.Fatal(err)
+	}
+	if got := server.Messages(); len(got) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	if _, dropped := errors.AsType[*dropError](p.Handle(t.Context(), dove.Message{ID: "2", Payload: []byte("not json")})); !dropped {
+		t.Fatal("unreadable message not dropped")
+	}
+	server.Fail("MAIL", "451 try later")
+	err = p.Handle(t.Context(), message(t, "3", Mail{To: "ada@example.test", Subject: "x", Text: "x"}))
+	if reply, ok := errors.AsType[*textproto.Error](err); !ok || reply.Code != 451 {
+		t.Fatal(err)
+	}
+	if _, dropped := errors.AsType[*dropError](err); dropped {
+		t.Fatal("transient failure dropped")
+	}
+	server.Fail("MAIL", "250 ok")
+
+	broker := dove.NewMemory()
+	src, err := broker.Subscribe("app.email", "mailer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead, err := broker.Subscribe("app.email.dlq", "audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.Publish(t.Context(), message(t, "4", Mail{To: "gone@example.test", Subject: "x", Text: "x"})); err != nil {
+		t.Fatal(err)
+	}
+	c := dove.NewConsumer(src, p.Handle, dove.ConsumerConfig{DeadLetter: broker, Logger: slog.New(slog.DiscardHandler)})
+	if err := c.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ds, err := dead.Fetch(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := ds[0].Message().Headers; h["dove-attempt"] != "1" || h["dove-error"] != "smtp: RCPT TO refused with 550" {
+		t.Fatalf("dead letter %+v", h)
+	}
+}
+
+// isPermanent reports an error marked with dove.Permanent around a message
+// that can never be sent.
+func isPermanent(err error) bool {
+	_, dropped := errors.AsType[*dropError](err)
+	_, direct := err.(*dropError)
+	return dropped && !direct && strings.HasSuffix(fmt.Sprintf("%T", err), "stopError")
 }

@@ -142,10 +142,17 @@ func New(cfg Config, logger *slog.Logger, middleware ...dove.Middleware) (*Publi
 	return p, nil
 }
 
-// Publish sends each message in turn. A message that can never be sent,
-// because its payload is not a Mail, its recipient is malformed or the
-// server refuses it for good with a 5xx reply, is logged and dropped. Any
-// other failure stops Publish, so that an outbox relay tries again later.
+// Publish sends each message in turn and stops at the first failure. A
+// message that can never be sent, because its payload is not a Mail, its
+// recipient is malformed or the server refuses its recipient or its content
+// for good with a 5xx reply to RCPT TO or DATA, is logged and fails with an
+// error marked with dove.Permanent, which an outbox relay makes a dead
+// letter. Its text names the stage and the reply code but not the server's
+// reply, which may quote the recipient. Any other failure is returned as it
+// is, so that the relay tries again later. That includes a 5xx reply to the
+// greeting, EHLO, STARTTLS, AUTH or MAIL FROM, which says the session or the
+// configuration is at fault, such as rotated credentials or a blocked
+// address, rather than the message.
 func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 	for _, msg := range msgs {
 		if err := p.deliver(ctx, msg); err != nil {
@@ -155,19 +162,53 @@ func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 	return nil
 }
 
-// deliverOne sends one message. It returns nil for a message that is
-// dropped for good, after logging why. The recipient stays out of the log:
-// the message ID leads to it for whoever may read the outbox.
-func (p *Publisher) deliverOne(ctx context.Context, msg dove.Message) error {
+// Handle sends one message as an email, as a dove.Handler, so that a
+// dove.Consumer with its retries, dead letters and deduplication can drive
+// the Publisher rather than an outbox relay. Like Publish, it reports a
+// message that can never be sent with an error marked with dove.Permanent.
+// Middleware given to New does not wrap it; configure the consumer's instead.
+func (p *Publisher) Handle(ctx context.Context, msg dove.Message) error {
+	if err := p.handle(ctx, msg); err != nil {
+		if _, ok := errors.AsType[*dropError](err); ok {
+			return dove.Permanent(err)
+		}
+		return err
+	}
+	return nil
+}
+
+// dropError is the failure of a message that can never be sent.
+type dropError struct {
+	err   error
+	stage string // empty for an unreadable message
+	code  int
+}
+
+// Error leaves out the server's reply, which may quote the recipient.
+func (e *dropError) Error() string {
+	if e.stage == "" {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("smtp: %s refused with %d", e.stage, e.code)
+}
+
+func (e *dropError) Unwrap() error { return e.err }
+
+// handle sends one message, returning a *dropError for a message that can
+// never be sent. The server's reply, which may quote the recipient, is
+// logged only at debug level.
+func (p *Publisher) handle(ctx context.Context, msg dove.Message) error {
 	var m Mail
 	if err := json.Unmarshal(msg.Payload, &m); err != nil {
-		p.logger.ErrorContext(ctx, "mail dropped: unreadable message", slog.String("id", msg.ID), slog.Any("error", err))
-		return nil
+		return &dropError{err: fmt.Errorf("smtp: unreadable message: %w", err)}
 	}
 	err := p.send(ctx, m)
-	if reply, ok := errors.AsType[*textproto.Error](err); ok && reply.Code >= 500 {
-		p.logger.WarnContext(ctx, "mail refused by the server", slog.String("id", msg.ID), slog.Int("code", reply.Code))
-		return nil
+	if failed, ok := errors.AsType[*stageError](err); ok {
+		if reply, ok := failed.refusal(); ok {
+			p.logger.DebugContext(ctx, "mail refused by the server", slog.String("id", msg.ID), slog.String("stage", failed.stage),
+				slog.Int("code", reply.Code), slog.String("reply", reply.Msg))
+			return &dropError{err: err, stage: failed.stage, code: reply.Code}
+		}
 	}
 	if err == nil {
 		p.logger.InfoContext(ctx, "mail sent", slog.String("id", msg.ID), slog.String("subject", m.Subject))
@@ -175,16 +216,68 @@ func (p *Publisher) deliverOne(ctx context.Context, msg dove.Message) error {
 	return err
 }
 
+// deliverOne sends one message for Publish. It logs why a message can never
+// be sent before failing it permanently. The recipient stays out of the log,
+// and so does the server's reply, which may quote it, except at debug level:
+// the message ID leads to it for whoever may read the outbox.
+func (p *Publisher) deliverOne(ctx context.Context, msg dove.Message) error {
+	err := p.handle(ctx, msg)
+	dropped, ok := errors.AsType[*dropError](err)
+	switch {
+	case !ok:
+		return err
+	case dropped.stage == "":
+		p.logger.ErrorContext(ctx, "mail cannot be sent: unreadable message", slog.String("id", msg.ID), slog.Any("error", dropped.err))
+	default:
+		p.logger.WarnContext(ctx, "mail refused by the server", slog.String("id", msg.ID), slog.String("stage", dropped.stage), slog.Int("code", dropped.code))
+	}
+	return dove.Permanent(err)
+}
+
+// The stages of a delivery that a stageError names.
+const (
+	stageConnect  = "connect"
+	stageGreeting = "greeting"
+	stageEHLO     = "EHLO"
+	stageStartTLS = "STARTTLS"
+	stageAuth     = "AUTH"
+	stageMail     = "MAIL FROM"
+	stageRcpt     = "RCPT TO"
+	stageData     = "DATA"
+)
+
+// stageError is a delivery failure with the stage it happened in, so that
+// deliverOne can tell a refusal of the message from a failed session.
+type stageError struct {
+	stage string
+	err   error
+}
+
+func (e *stageError) Error() string { return "smtp: " + e.stage + ": " + e.err.Error() }
+
+func (e *stageError) Unwrap() error { return e.err }
+
+// refusal returns the reply that refuses this message for good: a 5xx reply
+// to RCPT TO or DATA, including the reply after the data. A 5xx reply at any
+// earlier stage is about the session, not the message.
+func (e *stageError) refusal() (*textproto.Error, bool) {
+	reply, ok := errors.AsType[*textproto.Error](e.err)
+	if !ok || reply.Code < 500 || (e.stage != stageRcpt && e.stage != stageData) {
+		return nil, false
+	}
+	return reply, true
+}
+
 func (p *Publisher) send(ctx context.Context, m Mail) error {
 	to, err := mail.ParseAddress(m.To)
 	if err != nil {
-		return &textproto.Error{Code: 501, Msg: "invalid recipient"}
+		return &stageError{stageRcpt, &textproto.Error{Code: 501, Msg: "invalid recipient"}}
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", p.cfg.Addr)
 	if err != nil {
-		return err
+		return &stageError{stageConnect, err}
 	}
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
@@ -195,39 +288,49 @@ func (p *Publisher) send(ctx context.Context, m Mail) error {
 	c, err := netsmtp.NewClient(conn, p.host)
 	if err != nil {
 		conn.Close()
-		return err
+		return &stageError{stageGreeting, err}
 	}
 	defer c.Close()
+	// Calling Hello makes a failed EHLO show as such rather than as the
+	// failure of the command that follows.
+	if err := c.Hello("localhost"); err != nil {
+		return &stageError{stageEHLO, err}
+	}
 	if p.cfg.Security == StartTLS {
 		if ok, _ := c.Extension("STARTTLS"); !ok {
 			return errors.New("smtp: the server does not offer STARTTLS")
 		}
 		if err := c.StartTLS(tlsConfig); err != nil {
-			return err
+			return &stageError{stageStartTLS, err}
 		}
 	}
 	if p.cfg.Username != "" {
 		if err := c.Auth(netsmtp.PlainAuth("", p.cfg.Username, p.cfg.Password, p.host)); err != nil {
-			return err
+			return &stageError{stageAuth, err}
 		}
 	}
 	if err := c.Mail(p.from.Address); err != nil {
-		return err
+		return &stageError{stageMail, err}
 	}
 	if err := c.Rcpt(to.Address); err != nil {
-		return err
+		return &stageError{stageRcpt, err}
 	}
 	w, err := c.Data()
 	if err != nil {
-		return err
+		return &stageError{stageData, err}
 	}
 	if _, err := w.Write(p.compose(to, m)); err != nil {
-		return err
+		return &stageError{stageData, err}
 	}
 	if err := w.Close(); err != nil {
-		return err
+		return &stageError{stageData, err}
 	}
-	return c.Quit()
+	// The server has accepted the message, so a failed QUIT must not send it
+	// again.
+	if err := c.Quit(); err != nil {
+		p.logger.DebugContext(ctx, "QUIT failed after the mail was accepted", slog.Any("error", err))
+	}
+	return nil
 }
 
 // compose writes a plain-text message. Header values are encoded and the
