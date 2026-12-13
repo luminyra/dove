@@ -194,7 +194,7 @@ func (c *Consumer) processBatch(parent context.Context, batch []Delivery) error 
 			if cause == nil || resil.IsStop(cause) {
 				continue
 			}
-			if errors.Is(cause, resil.ErrRejected) {
+			if protective(cause) {
 				if _, ok := unique[i].(RejectableDelivery); !ok {
 					c.warnReject(ctx)
 					remaining[i]--

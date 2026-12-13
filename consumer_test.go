@@ -490,3 +490,76 @@ func TestBatchConsumerSurvivesSettlementFailure(t *testing.T) {
 		})
 	}
 }
+
+type rejectableStub struct {
+	deliveryStub
+	rejected, rejects int
+}
+
+func (d *rejectableStub) Rejected() int { return d.rejected }
+func (d *rejectableStub) Reject(_ context.Context, delay time.Duration) error {
+	d.rejects++
+	d.delay = delay
+	return nil
+}
+
+// A protective rejection waits by the number of rejections, at most 30s,
+// and a failure by the number of failed attempts, whatever the delivery's
+// attempt number.
+func TestProtectiveDelayIsBounded(t *testing.T) {
+	backoff := resil.Retry{Delay: time.Second, MaxDelay: resil.NoMaxDelay}
+	for _, test := range []struct {
+		name          string
+		err           error
+		n, rejected   int
+		tracks        bool
+		want          time.Duration
+		wantRejection bool
+	}{
+		{"first rejection after many", resil.ErrOpen, 20, 0, true, time.Second, true},
+		{"many rejections", resil.ErrOpen, 20, 19, true, maxRetryDelay, true},
+		{"untracked rejections", resil.ErrOpen, 20, 0, false, maxRetryDelay, false},
+		{"failure after rejections", errors.New("declined"), 3, 2, true, time.Second, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := NewConsumer(nil, func(context.Context, Message) error { return test.err }, ConsumerConfig{Backoff: backoff})
+			stub := deliveryStub{msg: Message{Topic: "orders", ID: "1"}, n: test.n}
+			var d Delivery = &stub
+			delay := func() time.Duration { return stub.delay }
+			if test.tracks {
+				r := &rejectableStub{deliveryStub: stub, rejected: test.rejected}
+				d, delay = r, func() time.Duration { return r.delay }
+			}
+			if err := c.process(t.Context(), d); err != nil {
+				t.Fatal(err)
+			}
+			if got := delay(); got != test.want {
+				t.Fatalf("delay %v, want %v", got, test.want)
+			}
+			if r, ok := d.(*rejectableStub); ok && (r.rejects == 1) != test.wantRejection {
+				t.Fatal(r.rejects)
+			}
+		})
+	}
+}
+
+// In place, consecutive rejections wait by their own count, at most 30s.
+func TestOrderedRejectionsWaitByTheirCount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		c := NewConsumer(nil, func(context.Context, Message) error {
+			if calls++; calls <= 7 {
+				return resil.ErrOpen
+			}
+			return nil
+		}, ConsumerConfig{Ordering: OrderByKey, Backoff: resil.Retry{Delay: time.Second, MaxDelay: resil.NoMaxDelay}})
+		d := &rejectableStub{msg: Message{Topic: "orders", ID: "1"}, n: 1}
+		start := time.Now()
+		if err := c.process(t.Context(), d); err != nil || d.acks != 1 {
+			t.Fatal(err, d.acks)
+		}
+		if elapsed := time.Since(start); elapsed != (1+2+4+8+16+30+30)*time.Second {
+			t.Fatal(elapsed)
+		}
+	})
+}

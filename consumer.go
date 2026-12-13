@@ -24,8 +24,8 @@ var errStopped = errors.New("dove: consumer stopped")
 // errInvalidFetch marks a source that broke the Fetch contract.
 var errInvalidFetch = errors.New("dove: source returned invalid deliveries")
 
-// maxRetryDelay caps the waits after failed fetches. A smaller
-// Backoff.MaxDelay takes precedence.
+// maxRetryDelay caps the waits that consume no retry budget: Fetch failures
+// and protective rejections. A smaller Backoff.MaxDelay takes precedence.
 const maxRetryDelay = 30 * time.Second
 
 // Ordering controls how a consumer schedules messages with the same key.
@@ -57,8 +57,11 @@ type ConsumerConfig struct {
 	HandlerTimeout time.Duration
 	// MaxAttempts includes the first attempt. Zero selects five.
 	MaxAttempts int
-	// Backoff determines the redelivery delay after a transient error and the
-	// wait after a failed Fetch, which is at most 30s.
+	// Backoff determines the redelivery delay after a transient error, by
+	// the number of failed attempts, and the wait after a failed Fetch. A
+	// protective rejection, matching resil.ErrRejected, waits Backoff of the
+	// delivery's rejections instead, and Fetch retries and protective
+	// rejections wait at most 30s.
 	Backoff resil.Retry
 	// DeadLetter publishes exhausted or permanent failures. Nil logs and acknowledges them.
 	DeadLetter Publisher
@@ -140,9 +143,7 @@ func (c *Consumer) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	backoff := c.cfg.Backoff
-	backoff.Attempts = 1
-	if err := backoff.Do(ctx, func(context.Context) error { return nil }); err != nil {
+	if err := c.cfg.Backoff.Validate(); err != nil {
 		return err
 	}
 	if c.cfg.Ordering == OrderByKey {
@@ -234,6 +235,25 @@ func (c *Consumer) fetch(ctx context.Context, max int) ([]Delivery, error) {
 
 func (c *Consumer) boundedDelay(attempt int) time.Duration {
 	return min(c.cfg.Backoff.Backoff(attempt), maxRetryDelay)
+}
+
+// protective reports a failure that should be redelivered without consuming
+// the retry budget: a policy rejection.
+func protective(err error) bool {
+	return errors.Is(err, resil.ErrRejected)
+}
+
+// protectiveDelay is the wait after the given number of consecutive
+// protective rejections. It is bounded, as a rejection is not a failure of
+// the delivery and an open circuit can last long.
+func (c *Consumer) protectiveDelay(rejections int) time.Duration {
+	return c.boundedDelay(rejections)
+}
+
+// failures returns the failed attempts of a delivery: its attempt number
+// without the protective rejections that the delivery tracks.
+func failures(d Delivery, attempt int) int {
+	return max(1, attempt-rejectionCount(d))
 }
 
 // logSettlement reports a failed settlement. The broker redelivers the
@@ -360,7 +380,7 @@ func (c *Consumer) process(parent context.Context, d Delivery) error {
 			if resil.IsStop(err) || err == nil {
 				return err, false
 			}
-			if errors.Is(err, resil.ErrRejected) {
+			if protective(err) {
 				if tracks {
 					rejected++
 				} else {
@@ -376,8 +396,8 @@ func (c *Consumer) process(parent context.Context, d Delivery) error {
 	return c.logSettlement(ctx, d, c.settle(ctx, d, msg, attempt, err))
 }
 
-// retryInPlace holds the lane during backoff, including policy rejections.
-// call reports whether its failure still has a retry budget. A policy
+// retryInPlace holds the lane during backoff, including protective rejections.
+// call reports whether its failure still has a retry budget. A protective
 // rejection always waits in the lane before the next admission attempt.
 func (c *Consumer) retryInPlace(ctx context.Context, first int, call func(context.Context, int) (error, bool)) (int, error) {
 	retry := c.cfg.Backoff
@@ -386,15 +406,18 @@ func (c *Consumer) retryInPlace(ctx context.Context, first int, call func(contex
 	retry.Retryable = func(error) bool { return again }
 	retry.OnRetry = nil
 	n := first - 1
+	rejections := 0
 	err := retry.Do(ctx, func(ctx context.Context) error {
 		for {
 			n++
 			var err error
 			err, again = call(ctx, n)
-			if !again || !errors.Is(err, resil.ErrRejected) {
+			if !again || !protective(err) {
+				rejections = 0
 				return err
 			}
-			if err := waitForRetry(ctx, retry.Backoff(n)); err != nil {
+			rejections++
+			if err := waitForRetry(ctx, c.protectiveDelay(rejections)); err != nil {
 				return err
 			}
 		}
@@ -448,14 +471,14 @@ func (c *Consumer) settle(ctx context.Context, d Delivery, msg Message, attempt 
 		log.DebugContext(ctx, "message processed")
 		return d.Ack(ctx)
 	}
-	delay := c.cfg.Backoff.Backoff(attempt)
+	delay := c.cfg.Backoff.Backoff(failures(d, attempt))
 	if !resil.IsStop(err) && c.cfg.Ordering == OrderNone {
-		if errors.Is(err, resil.ErrRejected) {
+		if protective(err) {
 			if r, ok := d.(RejectableDelivery); ok {
-				return r.Reject(ctx, delay)
+				return r.Reject(ctx, c.protectiveDelay(r.Rejected()+1))
 			}
 			c.warnReject(ctx)
-			return d.Nack(ctx, delay)
+			return d.Nack(ctx, c.protectiveDelay(attempt))
 		}
 		if attempt-rejectionCount(d) < c.cfg.MaxAttempts {
 			log.WarnContext(ctx, "retrying message", "err", err)
