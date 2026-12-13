@@ -207,7 +207,11 @@ func TestIntegrationRelaysAndDedup(t *testing.T) {
 					count++
 					tx := begin(t, o)
 					defer tx.Rollback()
-					if err := CompleteTx(ctx, tx, "g/"+key); err != nil {
+					ckey := "g/" + key
+					if key == "y" {
+						ckey = "" // The message being handled.
+					}
+					if err := CompleteTx(ctx, tx, ckey); err != nil {
 						return err
 					}
 					return tx.Commit()

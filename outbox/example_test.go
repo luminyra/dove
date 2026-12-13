@@ -30,8 +30,7 @@ func ExampleCompleteTx() {
 	_, err = db.ExecContext(ctx, "CREATE TABLE payments(order_id TEXT PRIMARY KEY)")
 	check(err)
 
-	const group = "payments"
-	handle := dove.Dedup(outbox.DedupStore(box), dove.DedupConfig{Group: group})(func(ctx context.Context, m dove.Message) error {
+	handle := dove.Dedup(outbox.DedupStore(box), dove.DedupConfig{Group: "payments"})(func(ctx context.Context, m dove.Message) error {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -43,7 +42,8 @@ func ExampleCompleteTx() {
 		if err := box.Publisher(tx).Publish(ctx, dove.Message{Topic: "payments.received", Key: m.Key}); err != nil {
 			return err
 		}
-		if err := outbox.CompleteTx(ctx, tx, group+"/"+m.ID); err != nil {
+		// The empty key selects the message being handled.
+		if err := outbox.CompleteTx(ctx, tx, ""); err != nil {
 			return err
 		}
 		return tx.Commit()

@@ -15,7 +15,7 @@
 - `dove.RevocableDelivery`, a public optional interface for deliveries that the broker can withdraw, replaces the internal ownership convention; NATS deliveries implement it, and the consumer still recognizes the convention of transports built against earlier releases, such as nats/v0.1.0. `dove.DedupOwner(ctx)` returns the lease owner, so that a `DedupStore` of your own can fence stale handlers as the built-in ones do. `DedupConfig.Group` may be empty to use the group in `HandlerInfo`.
 - `dovetest.Run` checks that a closed source reports `io.ErrClosedPipe`, which tells a consumer to stop. The `Source` documentation states the requirement.
 - `nats.NewPartitionedPublisher(js, partitions)` routes keys to the subjects that partitioned sources read; `NewPublisher` sends to the bare topic, which they never read. `nats.Config.Consumer` adjusts the durable consumers that dove creates, such as `DeliverPolicy`, after which dove sets the fields it depends on.
-- `(*outbox.Outbox).Schema()` returns the DDL for the outbox's own table prefix and dialect, one statement per element. A negative `RelayConfig.Retention` deletes rows as soon as they are forwarded, for payloads such as one-time links. Outbox dead letters carry `dove-error-code` like the consumer's.
+- `(*outbox.Outbox).Schema()` returns the DDL for the outbox's own table prefix and dialect, one statement per element. `outbox.CompleteTx(ctx, tx, "")` completes the message being handled, so that handlers need not rebuild the escaped key. A negative `RelayConfig.Retention` deletes rows as soon as they are forwarded, for payloads such as one-time links. Outbox dead letters carry `dove-error-code` like the consumer's.
 
 ### Changed
 

@@ -329,6 +329,25 @@ func TestMigrationFromV010(t *testing.T) {
 	}
 }
 
+// An empty key completes the message being handled, with its group escaped.
+func TestCompleteTxDefaultsToTheHandledMessage(t *testing.T) {
+	o := openOutbox(t)
+	handle := dove.Dedup(DedupStore(o), dove.DedupConfig{Group: "shop/eu"})(func(ctx context.Context, m dove.Message) error {
+		tx := begin(t, o)
+		if err := CompleteTx(ctx, tx, ""); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err := handle(t.Context(), dove.Message{ID: "id/42"}); err != nil {
+		t.Fatal(err)
+	}
+	var done int
+	if err := o.db.QueryRow("SELECT done FROM dove_outbox_dedup WHERE claim_key=?", hashedKey("shop%2Feu/id/42")).Scan(&done); err != nil || done != 1 {
+		t.Fatal(done, err)
+	}
+}
+
 // Plain settings carry configuration tags; settings made in code are
 // excluded from every source.
 func TestConfigTags(t *testing.T) {

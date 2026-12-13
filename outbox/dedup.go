@@ -20,12 +20,17 @@ func DedupStore(o *Outbox) dove.DedupStore { return &sqlStore{o} }
 // CompleteTx records successful handling in the same transaction as the
 // application's changes. Call it from a handler wrapped in dove.Dedup using
 // DedupStore, pass the handler context, and roll back tx on any error.
-// The key uses the escaped group, a slash, and the original message ID.
+// An empty key selects the message being handled, which is what a handler
+// almost always means. Otherwise the key is the group, with '%' and '/'
+// escaped as %25 and %2F, a slash, and the original message ID.
 func CompleteTx(ctx context.Context, tx *sql.Tx, key string) error {
 	s, ttl := lease.Store(ctx)
 	store, ok := s.(*sqlStore)
 	if !ok || tx == nil {
 		return errors.New("outbox: CompleteTx requires a transaction and a SQL deduplication handler context")
+	}
+	if key == "" {
+		key = lease.ClaimKey(ctx)
 	}
 	return store.complete(ctx, tx, key, ttl)
 }

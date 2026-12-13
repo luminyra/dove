@@ -119,7 +119,7 @@ Apply `box.Schema()`, one statement at a time for the outbox's table prefix and 
 
 A message that fails with `dove.Permanent` or `ErrUnsupported`, or transiently for `MaxAttempts` polls, is a dead letter. With `DeadLetter` set, the relay publishes it under `DeadLetterTopic` with the headers `dove.Consumer` sets, including `dove-error-code`; without it, the row stays in the table with `dead` and `last_error` set, an error is logged, and cleanup keeps it. Either way the key's next message follows. `MaxAttempts` is zero by default, so a broker outage never makes dead letters. Requeue a kept dead letter with `UPDATE dove_outbox SET dead=NULL, attempts=0, retry_at=0 WHERE seq=?`.
 
-A crash between broker publication and SQL commit can resend the same ID. For SQL side effects, wrap the handler with `dove.Dedup(outbox.DedupStore(box), cfg)` and call `outbox.CompleteTx(ctx, tx, key)` before committing. The runnable [payment example](outbox/example_test.go) handles the same event twice.
+A crash between broker publication and SQL commit can resend the same ID. For SQL side effects, wrap the handler with `dove.Dedup(outbox.DedupStore(box), cfg)` and call `outbox.CompleteTx(ctx, tx, "")`, where the empty key selects the message being handled, before committing. The runnable [payment example](outbox/example_test.go) handles the same event twice.
 
 ## Send email
 
