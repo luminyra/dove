@@ -17,6 +17,11 @@ import (
 var ErrInFlight = errs.Sentinel("dove: delivery in flight", errs.Code.Attr("DOVE_IN_FLIGHT"))
 
 // DedupStore records processing leases and completed message IDs.
+//
+// A store keeps the owner of each lease, which DedupOwner returns for the
+// context of Claim, Complete and Release. Complete and Release act only on a
+// lease of the same owner, so that a handler whose lease expired and passed
+// to another delivery cannot complete or release the new owner's lease.
 type DedupStore interface {
 	// Claim obtains a lease. It returns true for completed work and ErrInFlight for a live lease.
 	Claim(ctx context.Context, key string, lease time.Duration) (done bool, err error)
@@ -26,9 +31,16 @@ type DedupStore interface {
 	Release(ctx context.Context, key string) error
 }
 
+// DedupOwner returns the token that identifies the lease of the delivery
+// that Dedup is handling, for a DedupStore to record in Claim and compare in
+// Complete and Release. It returns an empty string for other contexts.
+func DedupOwner(ctx context.Context) string { return lease.Owner(ctx) }
+
 // DedupConfig selects the consumer group and deduplication windows.
 type DedupConfig struct {
-	// Group is the subscription group and must be nonempty.
+	// Group is the subscription group. Empty selects the group that the
+	// Consumer reports in HandlerInfo, from a DescribedSource; a delivery
+	// with neither fails.
 	Group string
 	// Lease defaults to one minute and should exceed the handler timeout.
 	Lease time.Duration
@@ -41,7 +53,7 @@ type DedupConfig struct {
 // cancellation, for at most five seconds, so a timed-out attempt still
 // releases its lease.
 func Dedup(store DedupStore, cfg DedupConfig) Middleware {
-	if store == nil || cfg.Group == "" || cfg.Lease < 0 || cfg.TTL < 0 {
+	if store == nil || cfg.Lease < 0 || cfg.TTL < 0 {
 		panic("dove: invalid deduplication configuration")
 	}
 	if cfg.Lease == 0 {
@@ -55,8 +67,15 @@ func Dedup(store DedupStore, cfg DedupConfig) Middleware {
 			if msg.ID == "" {
 				return Permanent(errors.New("dove: missing message ID"))
 			}
-			ctx = lease.Start(ctx, store, cfg.TTL)
-			key := lease.Key(cfg.Group, msg.ID)
+			group := cfg.Group
+			if group == "" {
+				info, _ := FromContext(ctx)
+				if group = info.Group; group == "" {
+					return errors.New("dove: deduplication needs a group: set DedupConfig.Group or consume from a source that describes its group")
+				}
+			}
+			key := lease.Key(group, msg.ID)
+			ctx = lease.Start(ctx, key, store, cfg.TTL)
 			done, err := store.Claim(ctx, key, cfg.Lease)
 			if err != nil || done {
 				return err

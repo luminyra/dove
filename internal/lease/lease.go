@@ -11,13 +11,20 @@ import (
 type contextKey struct{}
 type claim struct {
 	owner string
+	key   string
 	store any
 	ttl   time.Duration
 }
 
-// Start creates a context identifying a single delivery's claim.
-func Start(ctx context.Context, store any, ttl time.Duration) context.Context {
-	return context.WithValue(ctx, contextKey{}, claim{rand.Text(), store, ttl})
+// Start creates a context identifying a single delivery's claim of key.
+func Start(ctx context.Context, key string, store any, ttl time.Duration) context.Context {
+	return context.WithValue(ctx, contextKey{}, claim{rand.Text(), key, store, ttl})
+}
+
+// ClaimKey returns the key of the claim, empty outside a deduplicated handler.
+func ClaimKey(ctx context.Context) string {
+	c, _ := ctx.Value(contextKey{}).(claim)
+	return c.key
 }
 
 // Owner returns the claim token available to the store and transaction helpers.

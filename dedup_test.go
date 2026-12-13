@@ -3,6 +3,8 @@ package dove
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -51,7 +53,7 @@ func TestLeaseExpiryAndFencing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		old, fresh := lease.Start(t.Context(), nil, time.Hour), lease.Start(t.Context(), nil, time.Hour)
+		old, fresh := lease.Start(t.Context(), "", nil, time.Hour), lease.Start(t.Context(), "", nil, time.Hour)
 		claim := func(ctx context.Context, key string, wantDone bool, wantErr error) {
 			t.Helper()
 			done, err := s.Claim(ctx, key, time.Second)
@@ -110,7 +112,7 @@ func TestDedupFailures(t *testing.T) {
 		t.Fatal("invalid capacity")
 	}
 	s, _ = NewMemoryDedup(1)
-	for _, cfg := range []DedupConfig{{}, {Group: "orders", TTL: -1}, {Group: "orders", Lease: -1}} {
+	for _, cfg := range []DedupConfig{{Group: "orders", TTL: -1}, {Group: "orders", Lease: -1}} {
 		func() {
 			defer func() {
 				if recover() == nil {
@@ -257,5 +259,35 @@ func TestInFlightKeepsRetryBudget(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Without a Group, Dedup takes the group that the consumer reports, and a
+// delivery without either fails.
+func TestDedupGroupFromHandlerInfo(t *testing.T) {
+	s, _ := NewMemoryDedup(10)
+	var keys []string
+	h := Dedup(s, DedupConfig{})(func(ctx context.Context, _ Message) error {
+		keys = append(keys, lease.ClaimKey(ctx))
+		if DedupOwner(ctx) == "" {
+			t.Error("no lease owner")
+		}
+		return nil
+	})
+	c := &Consumer{sourceInfo: SourceInfo{Group: "pay/eu"}}
+	ctx := c.handlerContext(t.Context(), "orders", "1", 1)
+	for range 2 {
+		if err := h(ctx, Message{ID: "1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(keys, []string{"pay%2Feu/1"}) {
+		t.Fatal(keys)
+	}
+	if err := h(t.Context(), Message{ID: "2"}); err == nil || resil.IsStop(err) || !strings.Contains(err.Error(), "needs a group") {
+		t.Fatal(err)
+	}
+	if DedupOwner(t.Context()) != "" {
+		t.Fatal("owner outside a handler")
 	}
 }
