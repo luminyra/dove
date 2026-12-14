@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [outbox 0.3.0] - 2026-12-15
 
-To be released as `outbox/v0.3.0`.
+Released as `outbox/v0.3.0`.
 
 ### Added
 
