@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+To be released as `v0.4.0` and `nats/v0.4.0`.
+
+### Added
+
+- Request and reply, for a gateway that forwards a client's command to the service behind it and returns the answer. A `dove.RequestBroker` is a `dove.Requester`, whose `Request(ctx, req)` sends a request to the responders of the subject that its Topic names and returns the first reply within `ctx`, and opens a `dove.CallReceiver` with `Answer(subject, group)`: receivers that share a group get one request between them, receivers without a group each get every request. Headers travel both ways. Nothing is stored or retried: a request without responders fails with `dove.ErrNoResponders` (code `DOVE_NO_RESPONDERS`), a request or reply larger than the transport carries with `dove.ErrTooLarge` (code `DOVE_TOO_LARGE`, marked with `dove.Permanent`), the end of `ctx` with `ctx.Err()`, and a future `DeliverAt` with `ErrUnsupported`.
+- `dove.NewResponder(calls, handler, dove.ResponderConfig)` answers each request of a `CallReceiver` with a `dove.ReplyHandler` as a srv endpoint, with `Concurrency`, `HandlerTimeout`, `Middleware`, such as `oteldove.Middleware`, which sees the request and the handler's error, `OnDrop` and `Logger`. A handler error or panic is sent back in the reply's `dove-error`, `dove-error-code` and `dove-error-public` headers (`dove.HeaderError`, `HeaderErrorCode`, `HeaderErrorPublic`), from the outermost `errs.Code` and `errs.Public`, and `Request` returns it as an error matching `dove.ErrRemote` with the same code and public message; `dove.ReplyError(reply)` decodes it for a broker of your own. A reply larger than the transport carries is replaced with such an error that also matches `ErrTooLarge`. Errors with a code are logged at debug level, others and panics as errors. Handlers receive `HandlerInfo` with the subject as the topic. `Shutdown` drains the receiver, answering the requests it buffered, and `Close` discards them.
+- `dove.NewExchange(dove.ExchangeConfig{Pending, MaxPayload})` is an in-process `RequestBroker` whose receivers buffer `Pending` requests, 1024 by default, and whose requests and replies may hold `MaxPayload` bytes of payload and headers, 1 MiB by default.
+- `dovetest.RunRequest` checks a `RequestBroker`: a round trip with headers, queue groups, missing responders, handler errors and panics with their codes, the requester's deadline, oversized requests and replies, and a responder that drains or closes. The integration suite runs it against NATS.
+
 ## [0.3.0] - 2026-12-14
 
 Released as `v0.3.0` and `nats/v0.3.0`.

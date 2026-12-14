@@ -76,28 +76,38 @@ func (d *Direct) Publish(ctx context.Context, msgs ...Message) error {
 	}
 	for _, msg := range msgs {
 		msg.ID, msg.Time = envelope.Stamp(msg.ID, msg.Time)
-		var groups []string
-		members := make(map[string][]*directReceiver)
-		for _, r := range d.inboxes[msg.Topic] {
-			group := r.info.Group
-			if group == "" {
-				r.offer(msg)
-				continue
-			}
-			if _, seen := members[group]; !seen {
-				groups = append(groups, group)
-			}
-			members[group] = append(members[group], r)
-		}
-		for _, group := range groups {
-			turn := [2]string{msg.Topic, group}
-			n := d.turns[turn]
-			d.turns[turn] = n + 1
-			rs := members[group]
-			rs[n%len(rs)].offer(msg)
-		}
+		d.route(msg)
 	}
 	return nil
+}
+
+// route offers msg to every receiver of its inbox without a group and to one
+// receiver of each group, and returns how many it addressed. d.mu is held.
+func (d *Direct) route(msg Message) int {
+	var groups []string
+	members := make(map[string][]*directReceiver)
+	n := 0
+	for _, r := range d.inboxes[msg.Topic] {
+		group := r.info.Group
+		if group == "" {
+			r.offer(msg)
+			n++
+			continue
+		}
+		if _, seen := members[group]; !seen {
+			groups = append(groups, group)
+		}
+		members[group] = append(members[group], r)
+	}
+	for _, group := range groups {
+		turn := [2]string{msg.Topic, group}
+		i := d.turns[turn]
+		d.turns[turn] = i + 1
+		rs := members[group]
+		rs[i%len(rs)].offer(msg)
+		n++
+	}
+	return n
 }
 
 // Listen opens a receiver for inbox. A receiver gets only the messages
