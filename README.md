@@ -1,4 +1,4 @@
-<img align="right" src="https://images.luminyra.dev/luminyra/github/dove/logo.webp" alt="A wooden dove carrying a sealed envelope." width="96" height="96">
+<img align="right" src="https://images.luminyra.dev/luminyra/github/dove/logo-v4.webp" alt="A dove carrying a letter." width="96" height="96">
 
 # dove
 
@@ -10,7 +10,7 @@ pushes a message to a named node at most once, and
 [request and reply](#ask-a-service-and-wait-for-the-answer) asks a service
 and waits for its answer.
 
-<p align="center"><img src="https://images.luminyra.dev/luminyra/github/dove/cover.webp" alt="A wooden dove carries a sealed letter above a walnut mail sorter." width="640"></p>
+<p align="center"><img src="https://images.luminyra.dev/luminyra/github/dove/cover-v4.webp" alt="A carrier dove flies along a dotted route with a letter." width="640"></p>
 
 ## Process an order
 
@@ -33,7 +33,7 @@ and the publication time. Use the same application-supplied ID when retrying
 a publish with an uncertain outcome. Store handled IDs with business effects
 so a repeated delivery cannot charge twice.
 
-<p align="center"><a href="https://images.luminyra.dev/luminyra/github/dove/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/dove/demo.webp" alt="A publisher sends an order event. The consumer retries transient failures and acknowledges the delivery after processing succeeds." width="760"></a></p>
+<p align="center"><a href="https://images.luminyra.dev/luminyra/github/dove/demo-v4.webp"><img src="https://images.luminyra.dev/luminyra/github/dove/demo-v4.webp" alt="The first attempt fails temporarily. The handler succeeds on redelivery and the consumer acknowledges the event." width="760"></a></p>
 
 The consumer acknowledges a successful handler. Errors and panics trigger
 redelivery after `resil.Retry.Backoff`. A permanent error or the last attempt
