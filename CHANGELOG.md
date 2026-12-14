@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] - 2026-12-15
 
-To be released as `v0.4.0` and `nats/v0.4.0`.
+Released as `v0.4.0` and `nats/v0.4.0`.
 
 ### Added
 
