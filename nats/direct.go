@@ -42,6 +42,7 @@ type directConn interface {
 	PublishMsg(*natsgo.Msg) error
 	FlushTimeout(time.Duration) error
 	subscribe(subject, queue string) (directSub, error)
+	request(ctx context.Context, msg *natsgo.Msg) (*natsgo.Msg, error)
 }
 
 // directSub is the part of a synchronous subscription that a receiver uses.
@@ -54,6 +55,10 @@ type directSub interface {
 }
 
 type natsConn struct{ *natsgo.Conn }
+
+func (c natsConn) request(ctx context.Context, msg *natsgo.Msg) (*natsgo.Msg, error) {
+	return c.RequestMsgWithContext(ctx, msg)
+}
 
 func (c natsConn) subscribe(subject, queue string) (directSub, error) {
 	sub, err := c.QueueSubscribeSync(subject, queue)
@@ -153,6 +158,14 @@ func (d *Direct) Publish(ctx context.Context, msgs ...dove.Message) error {
 // when it is not empty, and returns once the server has confirmed the
 // subscription, so that later publications reach it.
 func (d *Direct) Listen(inbox, group string) (dove.Receiver, error) {
+	r, err := d.listen(inbox, group)
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (d *Direct) listen(inbox, group string) (*receiver, error) {
 	subject, err := d.subject(inbox)
 	if err != nil {
 		return nil, err
@@ -232,12 +245,18 @@ func (r *receiver) drops() int {
 // connection fails with dove.Permanent; a closed or drained receiver
 // reports io.ErrClosedPipe.
 func (r *receiver) Receive(ctx context.Context) (dove.Message, error) {
+	m, _, err := r.next(ctx)
+	return m, err
+}
+
+// next returns the next message and the raw one it came from.
+func (r *receiver) next(ctx context.Context) (dove.Message, *natsgo.Msg, error) {
 	for {
 		if r.closed.Load() {
-			return dove.Message{}, io.ErrClosedPipe
+			return dove.Message{}, nil, io.ErrClosedPipe
 		}
 		if n := r.drops(); n > 0 {
-			return dove.Message{}, dove.Dropped(n)
+			return dove.Message{}, nil, dove.Dropped(n)
 		}
 		msg, err := r.sub.NextMsgWithContext(ctx)
 		switch {
@@ -246,15 +265,15 @@ func (r *receiver) Receive(ctx context.Context) (dove.Message, error) {
 			if m.Topic == "" {
 				m.Topic = strings.TrimPrefix(msg.Subject, r.d.cfg.Prefix+".")
 			}
-			return m, nil
+			return m, msg, nil
 		case errors.Is(err, natsgo.ErrSlowConsumer):
 			continue // The client dropped messages; report them.
 		case r.closed.Load() || errors.Is(err, natsgo.ErrBadSubscription):
-			return dove.Message{}, io.ErrClosedPipe
+			return dove.Message{}, nil, io.ErrClosedPipe
 		case errors.Is(err, natsgo.ErrConnectionClosed) || errors.Is(err, natsgo.ErrPermissionViolation):
-			return dove.Message{}, dove.Permanent(err)
+			return dove.Message{}, nil, dove.Permanent(err)
 		default:
-			return dove.Message{}, err
+			return dove.Message{}, nil, err
 		}
 	}
 }

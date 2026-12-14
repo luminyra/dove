@@ -6,7 +6,9 @@ At-least-once event delivery for Go 1.27. A publisher sends messages and a
 consumer runs an idempotent handler for each delivery. A source belongs to one
 topic and consumer group. Replicas in the same group share work. For hops
 where speed matters more than durability, [direct delivery](#push-to-a-node)
-pushes a message to a named node at most once.
+pushes a message to a named node at most once, and
+[request and reply](#ask-a-service-and-wait-for-the-answer) asks a service
+and waits for its answer.
 
 <p align="center"><img src="https://images.luminyra.dev/luminyra/github/dove/cover.webp" alt="A wooden dove carries a sealed letter above a walnut mail sorter." width="640"></p>
 
@@ -189,8 +191,86 @@ for a metric. The NATS client also reports `ErrSlowConsumer` to the
 connection's error handler, which the application owns. `Shutdown` drains:
 it unsubscribes, handles the messages already buffered and waits for running
 handlers within its context. `Close` cancels handlers and discards the buffer.
-Request and reply is not offered. `dovetest.RunDirect` checks a
-`DirectBroker` of your own.
+`dovetest.RunDirect` checks a `DirectBroker` of your own; to wait for an
+answer, [ask a service](#ask-a-service-and-wait-for-the-answer).
+
+## Ask a service and wait for the answer
+
+A gateway that forwards a client's command to the service behind it, and
+returns that service's answer, needs a reply rather than a delivery. A
+`dove.RequestBroker` sends a request to the responders of the subject that
+its Topic names and waits for the first reply. `dove.NewExchange` works in
+process, for tests and single-process applications; `nats.NewExchange` uses
+core NATS request and reply, not JetStream, on the subject
+`<prefix>.<subject>`, with the prefix `dove.rpc` unless
+`ExchangeConfig.Prefix` sets another, the same for every requester and
+responder, and replies come back through the connection's shared response
+inbox. No stream should cover those subjects.
+
+```go
+exchange, err := nats.NewExchange(nats.ExchangeConfig{Conn: conn, Prefix: "im.rpc"})
+if err != nil {
+    return err
+}
+calls, err := exchange.Answer("chat", "chat")
+if err != nil {
+    return err
+}
+responder := dove.NewResponder(calls, handleChat, dove.ResponderConfig{
+    Concurrency: 64,
+    Middleware:  []dove.Middleware{oteldove.Middleware(ins)},
+})
+app.Add(srv.Serve("chat-rpc", responder))
+```
+
+The gateway asks with `exchange.Request(ctx, dove.Message{Topic: "chat",
+ID: requestID, Payload: body, Headers: identity})`, which reaches
+`im.rpc.chat`, and gives `ctx` the deadline it can wait. The payload is
+opaque, and headers travel both ways, so the user, session, device, command
+and trace context of a request reach the handler as they are. Responders that
+share a group, a NATS queue group, take one request each between them, which
+spreads the load over a service's replicas without service discovery;
+responders without a group each get every request, and the first reply wins.
+Nothing is stored or retried: a request without responders fails at once with
+an error matching `dove.ErrNoResponders` (code `DOVE_NO_RESPONDERS`), which
+NATS reports through its no-responders status, and a request or reply that is
+lost, or a responder that falls behind or restarts, leaves the requester
+waiting until `ctx` ends, when `Request` returns `ctx.Err()`. A request larger
+than the transport carries, 1 MiB by default in process
+(`ExchangeConfig.MaxPayload`) and the server's `max_payload` over NATS, fails
+with `dove.ErrTooLarge` (code `DOVE_TOO_LARGE`), marked with `dove.Permanent`.
+A future `DeliverAt` fails with `ErrUnsupported`. Retry only requests whose
+handler is idempotent, since a lost reply does not mean a lost request.
+
+A `dove.ReplyHandler` takes the request and returns the reply or an error.
+The responder sends an error back in the reply's headers: `dove-error` holds
+its message, `dove-error-code` its outermost `errs.Code` and
+`dove-error-public` its outermost `errs.Public`, so a handler can wrap a
+lower error with the code it means. `Request` turns such a reply into an
+error that matches `dove.ErrRemote` and carries the same code and public
+message, for the gateway to map to its client: `errs.Code.From(err)` returns
+`NOT_FOUND` for a handler's `errs.New("no such chat",
+errs.Code.Attr("NOT_FOUND"))`. A reply larger than the transport carries is
+replaced with such an error whose code is `DOVE_TOO_LARGE`, which also
+matches `dove.ErrTooLarge`. A panic is recovered and sent back as an error
+without a code. The responder logs errors without a code and panics as
+failures and errors with a code at debug level, as answers. A successful
+reply's Topic is the request's unless the handler sets one, and the
+responder removes the error headers from it. `dove.ReplyError(reply)`
+decodes these headers for a `RequestBroker` of your own.
+
+`dove.NewResponder` is a srv endpoint, like an inbox. Concurrency defaults to
+one and the handler deadline to 30 seconds. `Middleware`, such as
+`oteldove.Middleware`, sees the request and the handler's error;
+`dove.FromContext` returns the system, the subject as the topic, the group,
+the request ID and attempt one. A receiver that falls behind drops requests,
+which it reports as an inbox's receiver does, to the log and
+`ResponderConfig.OnDrop`; over NATS, `ExchangeConfig.PendingMsgs` and
+`PendingBytes` set its limits. `Shutdown` drains: it unsubscribes, answers
+the requests already buffered and waits for running handlers within its
+context, so a rolling restart loses no request that reached a replica.
+`Close` cancels handlers and discards the buffer. `dovetest.RunRequest`
+checks a `RequestBroker` of your own.
 
 ## Commit an event with an order
 

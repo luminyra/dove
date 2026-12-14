@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/luminyra/dove"
 	"github.com/luminyra/dove/dovetest"
 	"github.com/luminyra/dove/nats"
+	"github.com/luminyra/errs"
 	natsgo "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -564,6 +566,71 @@ func TestIntegrationNATSDirectContract(t *testing.T) {
 		}
 		return d
 	})
+}
+
+func TestIntegrationNATSRequestContract(t *testing.T) {
+	dovetest.RunRequest(t, func(t *testing.T) dove.RequestBroker {
+		x, err := nats.NewExchange(nats.ExchangeConfig{Conn: integrationConn(t), Prefix: "contract.rpc"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return x
+	})
+}
+
+func TestIntegrationNATSRequestAcrossConnections(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	backend, err := nats.NewExchange(nats.ExchangeConfig{Conn: integrationConn(t), Prefix: "im.rpc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	gateway, err := nats.NewExchange(nats.ExchangeConfig{Conn: integrationConn(t), Prefix: "im.rpc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	if _, err := gateway.Request(ctx, dove.Message{Topic: "chat"}); !errors.Is(err, dove.ErrNoResponders) {
+		t.Fatalf("Request before any responder = %v", err)
+	}
+	served := make([]atomic.Int64, 2)
+	for i := range served {
+		calls, err := backend.Answer("chat", "chat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := dove.NewResponder(calls, func(_ context.Context, req dove.Message) (dove.Message, error) {
+			served[i].Add(1)
+			if req.Headers["Im-User"] == "" {
+				return dove.Message{}, errs.New("anonymous", errs.Code.Attr("UNAUTHENTICATED"))
+			}
+			return dove.Message{Payload: append([]byte("re:"), req.Payload...)}, nil
+		}, dove.ResponderConfig{Concurrency: 8})
+		if err := r.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := r.Shutdown(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	const n = 100
+	for i := range n {
+		reply, err := gateway.Request(ctx, dove.Message{Topic: "chat", Payload: fmt.Append(nil, i), Headers: map[string]string{"Im-User": "u1"}})
+		if err != nil || string(reply.Payload) != fmt.Sprint("re:", i) {
+			t.Fatalf("Request %d = %q, %v", i, reply.Payload, err)
+		}
+	}
+	_, err = gateway.Request(ctx, dove.Message{Topic: "chat"})
+	if code, _ := errs.Code.From(err); !errors.Is(err, dove.ErrRemote) || code != "UNAUTHENTICATED" {
+		t.Fatalf("anonymous Request = %v", err)
+	}
+	// The queue group spreads requests over both responders.
+	if served[0].Load() == 0 || served[1].Load() == 0 || served[0].Load()+served[1].Load() != n+1 {
+		t.Fatalf("responders served %d and %d", served[0].Load(), served[1].Load())
+	}
 }
 
 func integrationConn(t *testing.T) *natsgo.Conn {

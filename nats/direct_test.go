@@ -3,6 +3,7 @@ package nats
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"reflect"
@@ -24,6 +25,9 @@ type fakeConn struct {
 	turns    map[string]int
 	sent     []*natsgo.Msg
 	failures map[string]error
+	replies  map[string]chan *natsgo.Msg // waiting requests by reply subject
+	requests int
+	max      int // the server's max_payload; zero means no limit
 }
 
 type fakeSub struct {
@@ -40,7 +44,7 @@ type fakeSub struct {
 }
 
 func newFakeConn() *fakeConn {
-	return &fakeConn{turns: map[string]int{}, failures: map[string]error{}}
+	return &fakeConn{turns: map[string]int{}, failures: map[string]error{}, replies: map[string]chan *natsgo.Msg{}}
 }
 
 func (c *fakeConn) PublishMsg(m *natsgo.Msg) error {
@@ -49,13 +53,81 @@ func (c *fakeConn) PublishMsg(m *natsgo.Msg) error {
 	if err := c.failures["publish"]; err != nil {
 		return err
 	}
+	if c.oversized(m) {
+		return natsgo.ErrMaxPayload
+	}
 	c.sent = append(c.sent, m)
+	if ch, ok := c.replies[m.Subject]; ok {
+		select {
+		case ch <- m:
+		default: // Answered already.
+		}
+		return nil
+	}
+	c.route(m)
+	return nil
+}
+
+// oversized reports a message larger than the server's max_payload, which
+// the client refuses before sending, counting headers as the client does.
+func (c *fakeConn) oversized(m *natsgo.Msg) bool {
+	size := len(m.Data)
+	for k, vs := range m.Header {
+		for _, v := range vs {
+			size += len(k) + len(v) + 4
+		}
+	}
+	return c.max > 0 && size > c.max
+}
+
+// request sends m with a reply subject of its own and waits for the first
+// reply, failing with ErrNoResponders when no subscription matches.
+func (c *fakeConn) request(ctx context.Context, m *natsgo.Msg) (*natsgo.Msg, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if err := c.failures["request"]; err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	if c.oversized(m) {
+		c.mu.Unlock()
+		return nil, natsgo.ErrMaxPayload
+	}
+	c.requests++
+	m.Reply = fmt.Sprintf("_INBOX.fake.%d", c.requests)
+	ch := make(chan *natsgo.Msg, 1)
+	c.replies[m.Reply] = ch
+	c.sent = append(c.sent, m)
+	n := c.route(m)
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.replies, m.Reply)
+		c.mu.Unlock()
+	}()
+	if n == 0 {
+		return nil, natsgo.ErrNoResponders
+	}
+	select {
+	case reply := <-ch:
+		return reply, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// route offers m to the matching subscriptions and returns how many. c.mu is held.
+func (c *fakeConn) route(m *natsgo.Msg) int {
+	n := 0
 	queues := map[string][]*fakeSub{}
 	var order []string
 	for _, s := range c.subs {
 		if s.subject != m.Subject {
 			continue
 		}
+		n++
 		if s.queue == "" {
 			s.offer(m)
 			continue
@@ -67,11 +139,11 @@ func (c *fakeConn) PublishMsg(m *natsgo.Msg) error {
 	}
 	for _, q := range order {
 		members := queues[q]
-		n := c.turns[m.Subject+" "+q]
-		c.turns[m.Subject+" "+q] = n + 1
-		members[n%len(members)].offer(m)
+		turn := c.turns[m.Subject+" "+q]
+		c.turns[m.Subject+" "+q] = turn + 1
+		members[turn%len(members)].offer(m)
 	}
-	return nil
+	return n
 }
 
 func (c *fakeConn) FlushTimeout(time.Duration) error { return c.failures["flush"] }
@@ -95,6 +167,7 @@ func (s *fakeSub) offer(m *natsgo.Msg) {
 		return
 	}
 	cp := natsgo.NewMsg(m.Subject)
+	cp.Reply = m.Reply
 	cp.Data = m.Data
 	maps.Copy(cp.Header, m.Header)
 	s.ch <- cp
