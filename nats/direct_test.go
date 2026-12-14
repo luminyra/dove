@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -95,9 +96,7 @@ func (s *fakeSub) offer(m *natsgo.Msg) {
 	}
 	cp := natsgo.NewMsg(m.Subject)
 	cp.Data = m.Data
-	for k, v := range m.Header {
-		cp.Header[k] = v
-	}
+	maps.Copy(cp.Header, m.Header)
 	s.ch <- cp
 }
 
