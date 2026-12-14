@@ -1,8 +1,12 @@
+<img align="right" src="https://images.luminyra.dev/luminyra/github/dove/logo.webp" alt="A wooden dove carrying a sealed envelope." width="96" height="96">
+
 # dove
 
 At-least-once event delivery for Go 1.27. A publisher sends messages and a
 consumer runs an idempotent handler for each delivery. A source belongs to one
 topic and consumer group. Replicas in the same group share work.
+
+<p align="center"><img src="https://images.luminyra.dev/luminyra/github/dove/cover.webp" alt="A wooden dove carries a sealed letter above a walnut mail sorter." width="640"></p>
 
 ## Process an order
 
@@ -24,6 +28,8 @@ Key: orderID, Payload: body})`. Unless supplied, the publisher sets a UUIDv7 ID
 and the publication time. Use the same application-supplied ID when retrying
 a publish with an uncertain outcome. Store handled IDs with business effects
 so a repeated delivery cannot charge twice.
+
+<p align="center"><a href="https://images.luminyra.dev/luminyra/github/dove/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/dove/demo.webp" alt="A publisher sends an order event. The consumer retries transient failures and acknowledges the delivery after processing succeeds." width="760"></a></p>
 
 The consumer acknowledges a successful handler. Errors and panics trigger
 redelivery after `resil.Retry.Backoff`. A permanent error or the last attempt
