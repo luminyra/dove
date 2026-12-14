@@ -1,4 +1,5 @@
-// Package nats implements dove publishing and durable pull subscriptions with JetStream.
+// Package nats implements dove publishing and durable pull subscriptions with
+// JetStream, and direct, at-most-once delivery to named inboxes over core NATS.
 package nats
 
 import (
@@ -287,8 +288,44 @@ func containsSubject(cfg *jetstream.StreamConfig, subject string) bool {
 	return slices.ContainsFunc(cfg.Subjects, func(filter string) bool { return matches(subject, filter) })
 }
 
+// validSubject reports whether s is a literal subject: dot-separated,
+// non-empty tokens without wildcards or white space.
+func validSubject(s string) bool {
+	return s != "" && !strings.ContainsAny(s, "*> \t\r\n") && !slices.Contains(strings.Split(s, "."), "")
+}
+
+// encode carries a stamped message to subject with dove's envelope headers.
+func encode(m dove.Message, subject string) *natsgo.Msg {
+	raw := natsgo.NewMsg(subject)
+	raw.Data = m.Payload
+	for k, v := range m.Headers {
+		if !protocolHeader(k) {
+			raw.Header.Set(k, v)
+		}
+	}
+	raw.Header.Set("Dove-Id", m.ID)
+	raw.Header.Set("Dove-Key", m.Key)
+	raw.Header.Set("Dove-Time", m.Time.Format(time.RFC3339Nano))
+	raw.Header.Set("Dove-Topic", m.Topic)
+	return raw
+}
+
+// decode reads dove's envelope headers. Fields that the headers lack stay
+// empty, Time among them, for the caller to fill.
+func decode(h natsgo.Header, data []byte) dove.Message {
+	tm, _ := time.Parse(time.RFC3339Nano, h.Get("Dove-Time"))
+	due, _ := time.Parse(time.RFC3339Nano, h.Get("Dove-Deliver-At"))
+	m := dove.Message{ID: h.Get("Dove-Id"), Key: h.Get("Dove-Key"), Topic: h.Get("Dove-Topic"), Time: tm, DeliverAt: due, Payload: slices.Clone(data), Headers: make(map[string]string)}
+	for k := range h {
+		if !protocolHeader(k) {
+			m.Headers[k] = h.Get(k)
+		}
+	}
+	return m
+}
+
 func wireMessage(m dove.Message, parts int, info *jetstream.StreamConfig) (*natsgo.Msg, error) {
-	if m.Topic == "" || strings.ContainsAny(m.Topic, "*> \t\r\n") || slices.Contains(strings.Split(m.Topic, "."), "") {
+	if !validSubject(m.Topic) {
 		return nil, errors.New("dove/nats: invalid topic")
 	}
 	dest := m.Topic
@@ -301,17 +338,7 @@ func wireMessage(m dove.Message, parts int, info *jetstream.StreamConfig) (*nats
 		return nil, unavailable("stream")
 	}
 	m.ID, m.Time = envelope.Stamp(m.ID, m.Time)
-	raw := natsgo.NewMsg(dest)
-	raw.Data = m.Payload
-	for k, v := range m.Headers {
-		if !protocolHeader(k) {
-			raw.Header.Set(k, v)
-		}
-	}
-	raw.Header.Set("Dove-Id", m.ID)
-	raw.Header.Set("Dove-Key", m.Key)
-	raw.Header.Set("Dove-Time", m.Time.Format(time.RFC3339Nano))
-	raw.Header.Set("Dove-Topic", m.Topic)
+	raw := encode(m, dest)
 	id := token(m.Topic, m.ID)
 	raw.Header.Set(jetstream.MsgIDHeader, id)
 	if !m.DeliverAt.IsZero() {

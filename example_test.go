@@ -58,3 +58,31 @@ func ExampleFromContext() {
 	}
 	// Output: memory orders.created payments order-7 1
 }
+
+func ExampleDirect() {
+	ctx := context.Background()
+	direct := dove.NewDirect(dove.DirectConfig{})
+	defer direct.Close()
+	// The access node that holds the recipient's connection listens on its own inbox.
+	receiver, err := direct.Listen("node-7", "")
+	if err != nil {
+		panic(err)
+	}
+	pushed := make(chan string, 1)
+	inbox := dove.NewInbox(receiver, func(_ context.Context, msg dove.Message) error {
+		pushed <- msg.Key + ": " + string(msg.Payload)
+		return nil
+	}, dove.InboxConfig{Ordering: dove.OrderByKey, Concurrency: 8})
+	if err := inbox.Start(ctx); err != nil {
+		panic(err)
+	}
+	// A chat service pushes a message to the node, at most once.
+	if err := direct.Publish(ctx, dove.Message{Topic: "node-7", Key: "conv-42", Payload: []byte("hello")}); err != nil {
+		panic(err)
+	}
+	fmt.Println(<-pushed)
+	if err := inbox.Shutdown(ctx); err != nil {
+		panic(err)
+	}
+	// Output: conv-42: hello
+}

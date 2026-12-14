@@ -551,27 +551,18 @@ func (s *Source) provisionMeta(ctx context.Context, bucket string) (jetstream.Ke
 
 // Message returns a snapshot of the event and its application headers.
 func (d *delivery) Message() dove.Message {
-	h := d.raw.Headers()
-	tm, err := time.Parse(time.RFC3339Nano, h.Get("Dove-Time"))
-	if err != nil {
-		tm = d.info.Timestamp
+	m := decode(d.raw.Headers(), d.raw.Data())
+	if m.Time.IsZero() {
+		m.Time = d.info.Timestamp
 	}
-	due, _ := time.Parse(time.RFC3339Nano, h.Get("Dove-Deliver-At"))
-	topic := h.Get("Dove-Topic")
-	if topic == "" {
-		topic = d.raw.Subject()
+	if m.Topic == "" {
+		m.Topic = d.raw.Subject()
 		if d.src.cfg.Partitions > 0 {
-			topic = d.src.cfg.Topic
+			m.Topic = d.src.cfg.Topic
 		}
 	}
-	m := dove.Message{ID: h.Get("Dove-Id"), Key: h.Get("Dove-Key"), Topic: topic, Time: tm, DeliverAt: due, Payload: slices.Clone(d.raw.Data()), Headers: make(map[string]string)}
 	if m.ID == "" {
 		m.ID = token(d.info.Stream, strconv.FormatUint(d.info.Sequence.Stream, 10))
-	}
-	for k := range h {
-		if !protocolHeader(k) {
-			m.Headers[k] = h.Get(k)
-		}
 	}
 	return m
 }

@@ -40,3 +40,35 @@ func ExampleNewBroker() {
 		log.Fatal(err)
 	}
 }
+
+func ExampleNewDirect() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := natsgo.Connect(natsgo.DefaultURL)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+	direct, err := nats.NewDirect(nats.DirectConfig{Conn: conn, Prefix: "im.push"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer direct.Close()
+	// The access node node-7 receives on im.push.node-7.
+	receiver, err := direct.Listen("node-7", "")
+	if err != nil {
+		log.Fatal(err)
+	}
+	inbox := dove.NewInbox(receiver, func(ctx context.Context, msg dove.Message) error {
+		log.Printf("push %s to the connections of conversation %s", msg.ID, msg.Key)
+		return nil
+	}, dove.InboxConfig{Concurrency: 16, Ordering: dove.OrderByKey})
+	if err := inbox.Start(ctx); err != nil {
+		log.Fatal(err)
+	}
+	defer inbox.Shutdown(ctx)
+	// A chat service that looked up the recipient's node pushes to it.
+	if err := direct.Publish(ctx, dove.Message{Topic: "node-7", Key: "conv-42", Payload: []byte("hello")}); err != nil {
+		log.Fatal(err)
+	}
+}

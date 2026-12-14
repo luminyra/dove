@@ -4,7 +4,9 @@
 
 At-least-once event delivery for Go 1.27. A publisher sends messages and a
 consumer runs an idempotent handler for each delivery. A source belongs to one
-topic and consumer group. Replicas in the same group share work.
+topic and consumer group. Replicas in the same group share work. For hops
+where speed matters more than durability, [direct delivery](#push-to-a-node)
+pushes a message to a named node at most once.
 
 <p align="center"><img src="https://images.luminyra.dev/luminyra/github/dove/cover.webp" alt="A wooden dove carries a sealed letter above a walnut mail sorter." width="640"></p>
 
@@ -116,6 +118,79 @@ Run `go run ./examples/orders` for an in-process example. Run `make check` for
 the root, NATS and outbox modules. The `integration-nats` and
 `integration-outbox` targets start disposable Docker servers and exercise
 their actual delivery and transaction semantics.
+
+## Push to a node
+
+Some hops need speed more than durability, such as pushing a chat message to
+the node that holds the recipient's connection, whose clients fill any gap
+from the conversation's sequence numbers. A `dove.DirectBroker` sends each
+message straight to the receivers listening on the inbox that its Topic
+names, without storing it. `dove.NewDirect` works in process, for tests and
+single-process applications; `nats.NewDirect` uses core NATS publish and
+subscribe, not JetStream, on the subject `<prefix>.<inbox>`, with the prefix
+`dove.direct` unless `DirectConfig.Prefix` sets another, the same for every
+publisher and receiver. No stream should cover those subjects.
+
+```go
+direct, err := nats.NewDirect(nats.DirectConfig{Conn: conn, Prefix: "im.push"})
+if err != nil {
+    return err
+}
+receiver, err := direct.Listen(nodeID, "")
+if err != nil {
+    return err
+}
+inbox := dove.NewInbox(receiver, pushToConnections, dove.InboxConfig{
+    Concurrency: 16,
+    Ordering:    dove.OrderByKey,
+})
+app.Add(srv.Serve("push", inbox))
+```
+
+A chat service publishes with `direct.Publish(ctx, dove.Message{Topic: nodeID,
+Key: conversationID, Payload: body})`; one call may address several nodes.
+Delivery is **at most once**: nothing is stored, acknowledged or retried, so
+a message is lost when no receiver listens, when its receiver falls behind,
+when the connection drops or when the node restarts. Messages from one
+publisher reach one receiver in publication order as long as they travel over
+one connection; messages from different publishers, or from one publisher
+over several connections, have no order. Keep the durable path, a `Broker`
+with a `Consumer` or the outbox, for anything that must not be lost, such as
+storing the message or counting it unread, and use the direct path only for
+the copy that a lost message costs no more than a client's catch-up.
+
+`Publish` stamps the ID and time as the durable publishers do and returns once
+the connection holds the messages, without waiting for the server. A message
+without receivers is discarded without an error. It refuses a future
+`DeliverAt` with `ErrUnsupported`, and the NATS publisher marks a message
+larger than the server accepts with `dove.Permanent`. `Listen(inbox, group)`
+returns once the server has confirmed the subscription, within
+`DirectConfig.Timeout`, so a later publication reaches it. Receivers with an
+empty group each get every message, which suits a broadcast inbox; receivers
+that share a group, a NATS queue group, get one copy between them. Headers
+travel as with the durable path, so `oteldove.Publisher` can wrap a direct
+publisher, and `oteldove.Middleware` in `InboxConfig.Middleware` continues
+the trace.
+
+`dove.NewInbox` runs a handler for each message of a receiver and is a srv
+endpoint. Concurrency defaults to one, which keeps the receiver's order;
+`OrderByKey` keeps the order of each key, such as a conversation, while
+`Concurrency` lanes run in parallel. `dove.FromContext` returns the system,
+the inbox as the topic, the group, the message ID and attempt one. A handler
+error or panic is logged and the message is gone. Busy handlers stop the inbox
+from receiving, and the receiver buffers what arrives meanwhile: up to
+`DirectConfig.Pending` messages in process, 1024 by default, or, over NATS,
+`PendingMsgs` and `PendingBytes`, the client's limits of 500,000 messages and
+64 MiB by default, which the connection's `SubChanLen`, 65,536 by default,
+also bounds. What arrives at a full buffer is dropped. `Receive` reports drops
+with an error matching `dove.ErrDropped` whose `dove.DropCount` gives their
+number, and the inbox logs them and passes the number to `InboxConfig.OnDrop`,
+for a metric. The NATS client also reports `ErrSlowConsumer` to the
+connection's error handler, which the application owns. `Shutdown` drains:
+it unsubscribes, handles the messages already buffered and waits for running
+handlers within its context. `Close` cancels handlers and discards the buffer.
+Request and reply is not offered. `dovetest.RunDirect` checks a
+`DirectBroker` of your own.
 
 ## Commit an event with an order
 

@@ -555,3 +555,71 @@ func TestIntegrationNATSMetaBucketTTL(t *testing.T) {
 		t.Fatal("bucket not updated again", err)
 	}
 }
+
+func TestIntegrationNATSDirectContract(t *testing.T) {
+	dovetest.RunDirect(t, func(t *testing.T) dove.DirectBroker {
+		d, err := nats.NewDirect(nats.DirectConfig{Conn: integrationConn(t), Prefix: "contract.direct"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	})
+}
+
+func integrationConn(t *testing.T) *natsgo.Conn {
+	t.Helper()
+	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.Close)
+	return conn
+}
+
+func TestIntegrationNATSDirectAcrossConnections(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	node, err := nats.NewDirect(nats.DirectConfig{Conn: integrationConn(t), PendingMsgs: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	chat, err := nats.NewDirect(nats.DirectConfig{Conn: integrationConn(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chat.Close()
+	r, err := node.Listen("node-9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Listen confirmed the subscription, so another connection reaches it at once.
+	const sent = 50
+	for i := range sent {
+		if err := chat.Publish(ctx, dove.Message{Topic: "node-9", ID: fmt.Sprint(i), Headers: map[string]string{"traceparent": "tp"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A receiver that falls behind keeps the first messages and reports the rest.
+	received, dropped, last := 0, 0, -1
+	for received+dropped < sent {
+		m, err := r.Receive(ctx)
+		if n, ok := dove.DropCount.From(err); ok {
+			dropped += n
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var i int
+		fmt.Sscan(m.ID, &i)
+		if i <= last || m.Topic != "node-9" || m.Headers["traceparent"] != "tp" {
+			t.Fatalf("received %+v after %d", m, last)
+		}
+		last = i
+		received++
+	}
+	if dropped == 0 || received == 0 {
+		t.Fatalf("received %d, dropped %d", received, dropped)
+	}
+}
