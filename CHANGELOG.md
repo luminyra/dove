@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+Released as `v0.3.0` and `nats/v0.3.0`.
+
 ### Added
 
 - Direct delivery, for hops where speed matters more than durability, such as pushing a chat message to the node that holds the recipient's connection. A `dove.DirectBroker` publishes each message to the receivers listening on the inbox that its Topic names, at most once: nothing is stored, acknowledged or retried, so a message is lost when no receiver listens, when its receiver falls behind or when the connection drops. Messages from one publisher reach one receiver in publication order over one connection; different publishers have no order. `Listen(inbox, group)` opens a `dove.Receiver`: receivers with an empty group each get every message, receivers that share a group one copy between them. `Receive` reports messages dropped at a full buffer with an error matching `dove.ErrDropped` (code `DOVE_DROPPED`), whose `dove.DropCount` gives their number; `dove.Dropped(n)` makes one for a receiver of your own. `Drain` stops new messages and returns the buffered ones before `io.ErrClosedPipe`. A future `DeliverAt` fails with `ErrUnsupported`.
