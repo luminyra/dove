@@ -21,5 +21,5 @@ until docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d outbox >/dev/null
 done
 export POSTGRES_DSN="postgres://postgres:test@$pg_host/outbox?sslmode=disable"
 export MYSQL_DSN="root:test@tcp($my_host)/outbox"
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 go test -race -count=1 -tags=integration -run '^TestIntegration' -v ./...

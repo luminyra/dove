@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run a broker suite against a disposable Docker container.
 set -eu
+cd "$(dirname "$0")/.."
 kind=${1:?specify nats}
 container=
 trap 'if [ -n "$container" ]; then docker rm -fv "$container" >/dev/null; fi' EXIT

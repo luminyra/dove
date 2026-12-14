@@ -54,7 +54,7 @@ check: fmt-check tidy vet fix cover programs ## Run the repository checks
 integration: integration-nats integration-outbox ## Test disposable transport and database containers
 
 integration-nats: ## Test against NATS JetStream
-	./integration.sh nats
+	./scripts/integration.sh nats
 
 integration-outbox: ## Test the SQL relay on PostgreSQL and MySQL
-	./outbox/integration.sh
+	./outbox/scripts/integration.sh
