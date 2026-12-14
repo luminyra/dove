@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+To be released as `outbox/v0.3.0`.
+
+### Added
+
+- `(*outbox.Outbox).Wake()` makes every running relay of the outbox poll at once instead of at its next `Interval`, and `(*outbox.Relay).Wake()` one relay. Call it right after the transaction that staged messages commits, such as with cask's `db.AfterCommit(ctx, func(context.Context) { box.Wake() })`, to forward them within milliseconds. Wake never blocks and coalesces: a wake during a poll makes one more poll when it ends. Relays in other processes are not woken and find the messages at their next poll.
+- `RelayConfig.Concurrency` (`CONCURRENCY`, default 1) forwards that many lanes of one poll in parallel within one relay, each lane's messages still one after another, so the order within a key holds. Each lane in progress takes a database connection to claim and settle it. The lanes in progress share the poll's `BatchSize` rows, a lane alone taking all of them, so `BatchSize` still bounds a poll. The default keeps the lanes one after another, as before; raise it on PostgreSQL and MySQL when one broker round trip per message limits throughput, keeping the connection pool larger than `Concurrency`. A publisher that panics now fails its lane, which is retried, instead of ending the poll.
+
+### Changed
+
+- **Behavior change: the relay honors `dove.Message.DeliverAt`.** A message staged with a future `DeliverAt` stays in the table until then, its time stored in the row's `retry_at` column, and the later messages of its key wait behind it to keep the key's order; the earlier messages of the key, other keys and messages without a key go on. The relay then publishes it with `DeliverAt` unchanged, now past. Before, the relay published it at once and left the delay to the broker, which NATS honored with a schedule and brokers without delays refused with `ErrUnsupported`, making a dead letter. A lane whose rows all wait is no longer claimed on every poll. No migration is needed: rows staged by earlier releases have `retry_at` 0 and go at once, and relays of outbox/v0.2.0 hold back the whole key while one of its rows waits, earlier rows included, so writers and relays can be upgraded in any order.
+- The relay polls as soon as it starts, then `Interval` after the end of each poll, instead of on multiples of `Interval`. A failed poll is logged as `outbox: relay poll failed` instead of tick's `scheduled job failed`.
+
 ## [0.4.0] - 2026-12-15
 
 Released as `v0.4.0` and `nats/v0.4.0`.

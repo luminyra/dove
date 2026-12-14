@@ -60,7 +60,7 @@ func TestRelaySchedulingAndRetention(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		o := openOutbox(t)
 		created := time.Now().UTC()
-		due := created.Add(30 * time.Minute)
+		due := created.Add(20 * time.Minute)
 		orders := []dove.Message{{ID: "a", Topic: "orders.timeout", Key: "account", Time: created, DeliverAt: due, Headers: map[string]string{"trace": "1"}, Payload: []byte("1")}, {ID: "b", Topic: "orders.timeout", Key: "account"}, {ID: "c", Topic: "orders.timeout", Key: "account"}}
 		stageForRelay(t, o, orders...)
 		var ids []string
@@ -69,6 +69,9 @@ func TestRelaySchedulingAndRetention(t *testing.T) {
 			calls++
 			if len(tick.LogAttrs(ctx)) == 0 {
 				t.Error("missing scheduled job context")
+			}
+			if time.Now().Before(due) {
+				t.Errorf("published %s before its delivery time", msgs[0].ID)
 			}
 			if calls == 1 {
 				return errors.New("broker unavailable")
@@ -85,12 +88,10 @@ func TestRelaySchedulingAndRetention(t *testing.T) {
 		if err := r.Start(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		synctest.Wait()
-		time.Sleep(time.Hour / 4)
-		synctest.Wait()
-		time.Sleep(time.Second)
-		synctest.Wait()
-		time.Sleep(time.Hour / 4)
+		// Polls at 0 and 15 minutes find a held, and b and c behind it. The
+		// poll at 30 minutes forwards a, after a retry, and b; the poll at 45
+		// minutes and a second forwards c.
+		time.Sleep(45*time.Minute + 2*time.Second)
 		synctest.Wait()
 		if err := r.Shutdown(t.Context()); err != nil {
 			t.Fatal(err)
@@ -623,7 +624,9 @@ func TestCleanupBatchesAndRunsAtStart(t *testing.T) {
 		if err := r.Start(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Millisecond)
+		// The first poll runs at the same time and may keep cleanup waiting
+		// for the SQLite lock for a while.
+		time.Sleep(time.Second)
 		synctest.Wait()
 		if err := r.Close(); err != nil {
 			t.Fatal(err)

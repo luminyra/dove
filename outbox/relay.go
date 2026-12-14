@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,10 +27,18 @@ import (
 // The tags of its plain settings let github.com/luminyra/conf and YAML or
 // JSON decoders fill them; the others are set in code.
 type RelayConfig struct {
-	// Interval is the time between polls. Zero selects 500 milliseconds.
+	// Interval is the time between polls, from the end of one to the start
+	// of the next. Zero selects 500 milliseconds. Wake polls at once.
 	Interval time.Duration `yaml:"interval" json:"interval" env:"INTERVAL" default:"500ms" usage:"time between polls"`
 	// BatchSize limits the number of rows forwarded per poll. Zero selects 100.
 	BatchSize int `yaml:"batch_size" json:"batch_size" env:"BATCH_SIZE" default:"100" usage:"most rows forwarded per poll"`
+	// Concurrency is the number of lanes that one relay forwards at the
+	// same time within a poll, each lane's messages still one after another
+	// in order. Each lane in progress takes a database connection to claim
+	// and settle it. Zero selects 1, forwarding the lanes one after another.
+	// The rows of a poll are shared among the lanes in progress, so
+	// BatchSize stays the limit of the whole poll.
+	Concurrency int `yaml:"concurrency" json:"concurrency" env:"CONCURRENCY" default:"1" usage:"lanes forwarded in parallel by one relay"`
 	// Retention is the lifetime of a forwarded row. Zero selects 24 hours.
 	// A negative Retention deletes each row as soon as it is forwarded, for
 	// payloads that should not outlive their delivery, such as mail with
@@ -63,7 +72,8 @@ type RelayConfig struct {
 	DeadLetterTopic func(topic string) string `yaml:"-" json:"-" env:"-"`
 	// Claimer optionally elects one replica to perform each hourly cleanup.
 	Claimer tick.Claimer `yaml:"-" json:"-" env:"-"`
-	// Logger receives scheduler errors and dead letters. Nil selects slog.Default.
+	// Logger receives failed polls, scheduler errors and dead letters. Nil
+	// selects slog.Default.
 	Logger *slog.Logger `yaml:"-" json:"-" env:"-"`
 }
 
@@ -74,6 +84,9 @@ type Relay struct {
 	cfg       RelayConfig
 	scheduler tick.Scheduler
 	setupErr  error
+	wake      chan struct{} // Holds one pending wake.
+	stop      chan struct{} // Closed when the relay stops polling.
+	stopOnce  sync.Once
 }
 
 // Relay constructs a single-use endpoint.
@@ -82,9 +95,16 @@ type Relay struct {
 // row, publishes outside any transaction, then marks the results and clears
 // the lease in a second short transaction. Business transactions therefore
 // wait for a relay only during those two transactions, never during
-// publication. Replicas forward different lanes at the same time, and one
-// lane at most by one relay at a time, keeping the order within a key.
-// Messages without a key have no order and are spread over their own lanes.
+// publication. Replicas forward different lanes at the same time, and so
+// does each relay, up to Concurrency lanes, but one lane at most by one relay
+// at a time, keeping the order within a key. Messages without a key have no
+// order and are spread over their own lanes.
+//
+// The relay polls when it starts, then Interval after each poll. Wake, or
+// Outbox.Wake, makes it poll at once, such as right after a transaction that
+// staged messages commits; polling remains for the messages that other
+// processes stage. A message whose DeliverAt is in the future waits in the
+// table until then, holding back the later messages of its key.
 //
 // Delivery is at least once. A crash after publication and before the
 // second transaction commits, or a lane taken over after its lease expired,
@@ -107,14 +127,17 @@ func (o *Outbox) Relay(pub dove.Publisher, cfg RelayConfig) *Relay {
 	if cfg.Lease == 0 {
 		cfg.Lease = 30 * time.Second
 	}
+	if cfg.Concurrency == 0 {
+		cfg.Concurrency = 1
+	}
 	if cfg.DeadLetterTopic == nil {
 		cfg.DeadLetterTopic = func(topic string) string { return topic + ".dlq" }
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	r := &Relay{box: o, pub: pub, cfg: cfg}
-	if pub == nil || cfg.Interval < 0 || cfg.BatchSize < 0 || cfg.Lease < 0 || cfg.MaxAttempts < 0 {
+	r := &Relay{box: o, pub: pub, cfg: cfg, wake: make(chan struct{}, 1), stop: make(chan struct{})}
+	if pub == nil || cfg.Interval < 0 || cfg.BatchSize < 0 || cfg.Lease < 0 || cfg.MaxAttempts < 0 || cfg.Concurrency < 0 {
 		r.setupErr = errors.New("outbox: invalid relay configuration")
 		return r
 	}
@@ -124,7 +147,9 @@ func (o *Outbox) Relay(pub dove.Publisher, cfg RelayConfig) *Relay {
 	}
 	r.scheduler.Logger = cfg.Logger
 	r.scheduler.Add(
-		tick.Job{Name: "outbox.relay", Schedule: tick.Every(cfg.Interval), Overlap: tick.Skip, Run: r.poll},
+		// One run polls until the relay stops, so that Wake can cut the
+		// wait between polls short.
+		tick.Job{Name: "outbox.relay", Schedule: &atStart{}, Overlap: tick.Skip, Run: r.run},
 		// Clean up once at startup too, so that a relay that never lives
 		// through a full hour still removes expired rows.
 		tick.Job{Name: "outbox.cleanup", Schedule: &atStart{next: tick.Every(time.Hour)}, Overlap: tick.Skip, Run: r.cleanup},
@@ -133,7 +158,7 @@ func (o *Outbox) Relay(pub dove.Publisher, cfg RelayConfig) *Relay {
 }
 
 // atStart runs a schedule's job right after the scheduler starts, then
-// follows next.
+// follows next, if any.
 type atStart struct {
 	started atomic.Bool
 	next    tick.Schedule
@@ -143,10 +168,14 @@ func (s *atStart) Next(after time.Time) time.Time {
 	if s.started.CompareAndSwap(false, true) {
 		return after.Add(time.Nanosecond)
 	}
+	if s.next == nil {
+		return time.Time{}
+	}
 	return s.next.Next(after)
 }
 
-// Start schedules forwarding and cleanup.
+// Start schedules forwarding and cleanup. The relay polls at once, then
+// Interval after each poll, or sooner when woken.
 func (r *Relay) Start(ctx context.Context) error {
 	if r.setupErr != nil {
 		return r.setupErr
@@ -155,10 +184,60 @@ func (r *Relay) Start(ctx context.Context) error {
 }
 
 // Shutdown stops polling and drains any active forwarding within ctx.
-func (r *Relay) Shutdown(ctx context.Context) error { return r.scheduler.Shutdown(ctx) }
+func (r *Relay) Shutdown(ctx context.Context) error {
+	r.halt()
+	return r.scheduler.Shutdown(ctx)
+}
 
 // Close immediately cancels the relay and waits for its jobs to finish.
-func (r *Relay) Close() error { return r.scheduler.Close() }
+func (r *Relay) Close() error {
+	r.halt()
+	return r.scheduler.Close()
+}
+
+func (r *Relay) halt() { r.stopOnce.Do(func() { close(r.stop) }) }
+
+// Wake makes the relay poll now instead of at its next Interval, such as
+// right after the transaction that staged messages commits. It never
+// blocks: during a poll, the relay polls again once it is done, and wakes
+// that come in before then make that one poll. A relay that is not running
+// polls once when it starts, as it does anyway. Outbox.Wake wakes every
+// running relay of an outbox.
+func (r *Relay) Wake() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run polls until the relay stops: at once, then Interval after each poll
+// or when woken. A poll's failure is logged and the next poll follows as
+// usual; a lane whose publisher panics fails like any other.
+func (r *Relay) run(ctx context.Context) error {
+	r.box.register(r, true)
+	defer r.box.register(r, false)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-r.stop: // Shutdown and Close stop the relay before its context.
+			return nil
+		case <-timer.C:
+		case <-r.wake:
+		}
+		select {
+		case <-r.stop:
+			return nil
+		default:
+		}
+		if err := r.poll(ctx); err != nil && ctx.Err() == nil {
+			r.cfg.Logger.ErrorContext(ctx, "outbox: relay poll failed", "job", "outbox.relay", "error", err)
+		}
+		// A wake that came in during the poll is still pending and cuts
+		// this wait short.
+		timer.Reset(r.cfg.Interval)
+	}
+}
 
 // Wait blocks until the relay stops and all running jobs have exited.
 func (r *Relay) Wait() error { return r.scheduler.Wait() }
@@ -201,10 +280,10 @@ type outcome struct {
 }
 
 func (r *Relay) poll(ctx context.Context) error {
-	// Discover candidate lanes without locking them. Claim each one by its
-	// primary key afterwards.
-	query := "SELECT lane FROM " + r.box.table + " WHERE sent IS NULL AND dead IS NULL GROUP BY lane ORDER BY MIN(seq)"
-	rows, err := r.box.db.QueryContext(ctx, query)
+	// Discover the lanes with rows due, without locking them. Claim each one
+	// by its primary key afterwards.
+	query := "SELECT lane FROM " + r.box.table + " WHERE sent IS NULL AND dead IS NULL AND retry_at<=? GROUP BY lane ORDER BY MIN(seq)"
+	rows, err := r.box.db.QueryContext(ctx, r.box.bind(query), time.Now().UnixNano())
 	if err != nil {
 		return err
 	}
@@ -220,20 +299,51 @@ func (r *Relay) poll(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	remaining := r.cfg.BatchSize
+	return r.forwardLanes(ctx, lanes)
+}
+
+// laneResult reports a lane forwarded by forwardLanes.
+type laneResult struct {
+	lane, limit, done int
+	err               error
+}
+
+// forwardLanes forwards lanes in their order, up to Concurrency at a time,
+// sharing BatchSize rows among them: each lane may take an equal part of the
+// rows not yet given to the lanes in progress, all of them when it is the
+// only one left, and what a lane does not forward goes back to the others.
+func (r *Relay) forwardLanes(ctx context.Context, lanes []int) error {
+	results := make(chan laneResult)
+	remaining, inflight, next := r.cfg.BatchSize, 0, 0
 	var failures []error
-	for _, lane := range lanes {
-		n, err := r.forwardLane(ctx, lane, remaining)
-		remaining -= n
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			failures = append(failures, fmt.Errorf("outbox: lane %d: %w", lane, err))
+	for {
+		for inflight < r.cfg.Concurrency && next < len(lanes) && remaining > 0 && ctx.Err() == nil {
+			share := min(r.cfg.Concurrency-inflight, len(lanes)-next)
+			limit := (remaining + share - 1) / share
+			remaining -= limit
+			inflight++
+			lane := lanes[next]
+			next++
+			go func() {
+				res := laneResult{lane: lane, limit: limit}
+				if p := errs.Recover(func() { res.done, res.err = r.forwardLane(ctx, lane, limit) }); p != nil {
+					res.err = p
+				}
+				results <- res
+			}()
 		}
-		if remaining == 0 {
+		if inflight == 0 {
 			break
 		}
+		res := <-results
+		inflight--
+		remaining += res.limit - res.done
+		if res.err != nil && ctx.Err() == nil {
+			failures = append(failures, fmt.Errorf("outbox: lane %d: %w", res.lane, res.err))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return errors.Join(failures...)
 }
@@ -309,11 +419,13 @@ func (r *Relay) claim(ctx context.Context, lane, limit int, owner string, now ti
 	if n, err := result.RowsAffected(); err != nil || n == 0 {
 		return nil, err
 	}
-	// A key waits while its first pending row waits for a retry; the rows of
-	// other keys fill the batch.
-	query := "SELECT seq,key_hash,attempts,envelope FROM " + o.table + " WHERE lane=? AND sent IS NULL AND dead IS NULL AND key_hash NOT IN (" +
-		"SELECT key_hash FROM " + o.table + " WHERE lane=? AND sent IS NULL AND dead IS NULL AND retry_at>?) ORDER BY seq LIMIT ?"
-	rows, err := tx.QueryContext(ctx, o.bind(query), lane, lane, nanos, limit)
+	// A row that waits, for a retry or for its DeliverAt, holds back itself
+	// and the later rows of its key; the earlier rows of the key and the rows
+	// of other keys fill the batch.
+	query := "SELECT p.seq,p.key_hash,p.attempts,p.envelope FROM " + o.table + " p LEFT JOIN (" +
+		"SELECT key_hash, MIN(seq) AS held FROM " + o.table + " WHERE lane=? AND sent IS NULL AND dead IS NULL AND retry_at>? GROUP BY key_hash" +
+		") w ON w.key_hash=p.key_hash WHERE p.lane=? AND p.sent IS NULL AND p.dead IS NULL AND (w.held IS NULL OR p.seq<w.held) ORDER BY p.seq LIMIT ?"
+	rows, err := tx.QueryContext(ctx, o.bind(query), lane, nanos, lane, limit)
 	if err != nil {
 		return nil, err
 	}

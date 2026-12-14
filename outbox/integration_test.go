@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,6 +164,77 @@ func TestIntegrationRelaysAndDedup(t *testing.T) {
 			}
 			if p.ids[len(p.ids)-1] != "d2" {
 				t.Fatal(p.ids)
+			}
+			// A message due later waits in the table with the later messages
+			// of its key, and its earlier messages go on.
+			due := time.Now().Add(1500 * time.Millisecond)
+			tx = begin(t, o)
+			if err := o.Publisher(tx).Publish(ctx, dove.Message{Topic: "orders", Key: "e", ID: "e1"}, dove.Message{Topic: "orders", Key: "e", ID: "e2", DeliverAt: due},
+				dove.Message{Topic: "orders", Key: "e", ID: "e3"}, dove.Message{Topic: "orders", ID: "e-free", DeliverAt: due}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			later := &capturePublisher{}
+			delayed := o.Relay(later, RelayConfig{})
+			if err := delayed.poll(ctx); err != nil || !slices.Equal(later.ids, []string{"e1"}) {
+				t.Fatal(later.ids, err)
+			}
+			time.Sleep(time.Until(due))
+			if err := delayed.poll(ctx); err != nil || !slices.Equal(later.ids, []string{"e1", "e2", "e3", "e-free"}) {
+				t.Fatal(later.ids, err)
+			}
+			// A relay forwards several lanes at once, each in order, and polls
+			// at once when woken.
+			woken := &capturePublisher{}
+			parallel := o.Relay(woken, RelayConfig{Interval: time.Hour, Concurrency: 4})
+			if err := parallel.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer parallel.Close()
+			var want []string
+			tx = begin(t, o)
+			for _, key := range keysInLanes(6) {
+				for i := range 3 {
+					id := key + "/" + string(rune('0'+i))
+					want = append(want, id)
+					if err := o.Publisher(tx).Publish(ctx, dove.Message{Topic: "orders", Key: key, ID: id}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			o.Wake()
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				woken.mu.Lock()
+				n := len(woken.ids)
+				woken.mu.Unlock()
+				if n == len(want) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("woken relay forwarded %d of %d", n, len(want))
+				}
+			}
+			woken.mu.Lock()
+			got := slices.Clone(woken.ids)
+			woken.mu.Unlock()
+			for _, key := range keysInLanes(6) {
+				var order []string
+				for _, id := range got {
+					if strings.HasPrefix(id, key+"/") {
+						order = append(order, id)
+					}
+				}
+				if !slices.Equal(order, []string{key + "/0", key + "/1", key + "/2"}) {
+					t.Fatal(key, order)
+				}
+			}
+			if err := parallel.Close(); err != nil {
+				t.Fatal(err)
 			}
 			// Two transactions publishing the same keys in opposite orders
 			// lock their lanes in one order and do not deadlock.

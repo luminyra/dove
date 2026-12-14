@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luminyra/dove"
@@ -46,6 +48,9 @@ type Outbox struct {
 	db      *sql.DB
 	table   string
 	dialect Dialect
+
+	mu     sync.Mutex
+	relays map[*Relay]struct{} // The started relays that Wake wakes.
 }
 
 var identifier = regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -67,6 +72,34 @@ func New(db *sql.DB, cfg Config) (*Outbox, error) {
 		return nil, errors.New("outbox: invalid table identifier")
 	}
 	return &Outbox{db: db, table: cfg.Table, dialect: cfg.Dialect}, nil
+}
+
+// Wake makes every running relay of this outbox poll now instead of at its
+// next Interval, such as right after a transaction that staged messages
+// commits. It never blocks: a relay that is polling polls again once it is
+// done, and wakes that come in before then make that one poll. Relays of
+// other Outbox values, or in other processes, are not woken and find the
+// messages at their next poll.
+func (o *Outbox) Wake() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for r := range o.relays {
+		r.Wake()
+	}
+}
+
+// register adds or removes a running relay for Wake.
+func (o *Outbox) register(r *Relay, running bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !running {
+		delete(o.relays, r)
+		return
+	}
+	if o.relays == nil {
+		o.relays = make(map[*Relay]struct{})
+	}
+	o.relays[r] = struct{}{}
 }
 
 // Schema returns idempotent DDL for the default dove_outbox table prefix.
@@ -201,6 +234,11 @@ func (o *Outbox) lockLane() string {
 // the same keys in a different order within one Publish cannot deadlock.
 // Transactions that call Publish several times, each with different keys,
 // should do so in a consistent key order.
+//
+// A message whose DeliverAt is in the future is held in the table until
+// then, and the later messages of its key wait behind it, keeping the key's
+// order; other keys go on. The relay then publishes it with DeliverAt
+// unchanged, now past.
 func (p publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 	if p.tx == nil {
 		return errors.New("outbox: missing transaction")
@@ -209,9 +247,11 @@ func (p publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 		lane  int
 		group string
 		body  []byte
+		due   int64
 	}
 	rows := make([]staged, 0, len(msgs))
 	var locks []int
+	now := time.Now()
 	for _, msg := range msgs {
 		if msg.Topic == "" {
 			return errors.New("outbox: missing topic")
@@ -225,7 +265,7 @@ func (p publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 		if keyed {
 			locks = append(locks, lane)
 		}
-		rows = append(rows, staged{lane, group, body})
+		rows = append(rows, staged{lane, group, body, notBefore(msg.DeliverAt, now)})
 	}
 	slices.Sort(locks)
 	// The upsert holds a write lock until the business transaction ends,
@@ -238,12 +278,28 @@ func (p publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 		}
 	}
 	for _, row := range rows {
-		if _, err := p.tx.ExecContext(ctx, p.box.bind("INSERT INTO "+p.box.table+"(lane,key_hash,envelope) VALUES (?,?,?)"), row.lane, row.group, row.body); err != nil {
+		if _, err := p.tx.ExecContext(ctx, p.box.bind("INSERT INTO "+p.box.table+"(lane,key_hash,envelope,retry_at) VALUES (?,?,?,?)"), row.lane, row.group, row.body, row.due); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
 }
+
+// notBefore returns the retry_at value that holds a message back until
+// deliverAt, in Unix nanoseconds, or zero for a message due now. An instant
+// beyond the range of int64 nanoseconds, after the year 2262, is held for
+// ever.
+func notBefore(deliverAt, now time.Time) int64 {
+	switch {
+	case !deliverAt.After(now):
+		return 0
+	case deliverAt.After(maxNanos):
+		return math.MaxInt64
+	}
+	return deliverAt.UnixNano()
+}
+
+var maxNanos = time.Unix(0, math.MaxInt64)
 
 // stored is the JSON envelope of a staged message. Its field names are
 // those that encoding/json gave dove.Message in outbox/v0.1.0, so that rows

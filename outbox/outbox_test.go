@@ -365,13 +365,16 @@ func TestConfigTags(t *testing.T) {
 	}
 }
 
-// SQLite reads a lane's batch from the partial index of pending rows, and
-// discovers lanes without scanning the table.
+// SQLite reads a lane's batch, and the rows that hold back their keys, from
+// the partial index of pending rows, and discovers lanes without scanning
+// the table.
 func TestQueriesUseIndexes(t *testing.T) {
 	o := openOutbox(t)
 	for query, index := range map[string]string{
-		"SELECT lane FROM dove_outbox WHERE sent IS NULL AND dead IS NULL GROUP BY lane ORDER BY MIN(seq)": "USING INDEX",
-		"SELECT seq FROM dove_outbox WHERE lane=1 AND sent IS NULL AND dead IS NULL ORDER BY seq LIMIT 5":  "dove_outbox_unsent",
+		"SELECT lane FROM dove_outbox WHERE sent IS NULL AND dead IS NULL AND retry_at<=1 GROUP BY lane ORDER BY MIN(seq)": "USING INDEX",
+		"SELECT seq FROM dove_outbox WHERE lane=1 AND sent IS NULL AND dead IS NULL ORDER BY seq LIMIT 5":                  "dove_outbox_unsent",
+		"SELECT p.seq FROM dove_outbox p LEFT JOIN (SELECT key_hash, MIN(seq) AS held FROM dove_outbox WHERE lane=1 AND sent IS NULL AND dead IS NULL AND retry_at>1 GROUP BY key_hash) w ON w.key_hash=p.key_hash " +
+			"WHERE p.lane=1 AND p.sent IS NULL AND p.dead IS NULL AND (w.held IS NULL OR p.seq<w.held) ORDER BY p.seq LIMIT 5": "SEARCH p USING INDEX dove_outbox_unsent",
 	} {
 		rows, err := o.db.Query("EXPLAIN QUERY PLAN " + query)
 		if err != nil {
