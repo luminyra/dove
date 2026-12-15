@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+Released as `v0.5.0`.
+
 - Check responder contexts and SQL row counts. Index deduplication expirations so a full store can reclaim a slot without scanning live leases.
 
 - Validate dead-letter topics at startup and retry invalid routes and permanent publish failures. Cap dove-error at 1 KiB and count only oversized drops. Back off ordered retries and preserve SMTP Message-ID across retries.
