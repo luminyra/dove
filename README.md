@@ -95,7 +95,7 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   waits out leader elections and server restarts. A deleted consumer or stream,
   a permission violation or a closed connection stops the consumer. A failed
   claim renewal cancels only that partition's handler, leaving its message to
-  be redelivered once the claim expires. Settlements and claim renewals of
+  be redelivered once the claim expires. A failed settlement stops the heartbeat. An unconfirmed message can be redelivered after AckWait and any remaining partition lease expire. Settlements and claim renewals of
   different receipts run in parallel. Idle partitions are polled less often,
   down to once a second. Publish to partitioned topics with
   `nats.NewPartitionedPublisher(js, partitions)` or the broker; a plain

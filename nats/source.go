@@ -663,16 +663,23 @@ func (d *delivery) settle(ctx context.Context, op settlement, delay time.Duratio
 	s := d.src
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if !s.isActive(d) {
 		return errInactive
+	}
+	// Settlement is terminal even on failure. Stop extending AckWait
+	// and let any unreleased partition claim expire.
+	defer func() {
+		s.mu.Lock()
+		s.forget(d)
+		s.mu.Unlock()
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	defer cancel()
 	if err := d.renewLease(ctx); err != nil {
-		d.revokeLease(err)
+		d.revoke(err)
 		return err
 	}
 	if op == acknowledge {
@@ -695,9 +702,6 @@ func (d *delivery) settle(ctx context.Context, op settlement, delay time.Duratio
 			return err
 		}
 	}
-	s.mu.Lock()
-	s.forget(d)
-	s.mu.Unlock()
 	var err error
 	if op == acknowledge && d.stored {
 		err = s.meta.Purge(ctx, d.metaKey)

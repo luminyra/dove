@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- JetStream stops renewing receipts on failed or canceled settlement so the broker can redeliver them.
+
 ## [outbox 0.3.0] - 2026-12-15
 
 Released as `outbox/v0.3.0`.

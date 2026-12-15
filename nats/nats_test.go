@@ -344,7 +344,7 @@ func TestRoundTripAndSettlements(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		requireError(t, d.Nack(ctx, 0), context.Canceled)
+		requireError(t, d.Nack(ctx, 0), errInactive)
 		_, err := s.Fetch(ctx, 1)
 		requireError(t, err, context.Canceled)
 		_, err = s.Fetch(ctx, 0)
@@ -511,18 +511,27 @@ func TestRetryAndLeaseErrors(t *testing.T) {
 		m.failures["ack"] = fail
 		requireError(t, d.Ack(t.Context()), fail)
 		delete(m.failures, "ack")
+		c.batch = []*batch{incoming(m)}
+		d = fetch(t, s, 1)[0]
 		js.failures["createKV"] = fail
 		requireError(t, d.(dove.RejectableDelivery).Reject(t.Context(), 0), fail)
 		delete(js.failures, "createKV")
+		c.batch = []*batch{incoming(m)}
+		d = fetch(t, s, 1)[0]
 		kv, err := s.metadata(t.Context(), true)
 		requireOK(t, err)
 		k := kv.(*fakeKV)
 		k.failures["put"] = fail
 		requireError(t, d.(dove.RejectableDelivery).Reject(t.Context(), 0), fail)
 		delete(k.failures, "put")
+		c.batch = []*batch{incoming(m)}
+		d = fetch(t, s, 1)[0]
 		m.failures["nak"] = fail
 		requireError(t, d.(dove.RejectableDelivery).Reject(t.Context(), 0), fail)
 		delete(m.failures, "nak")
+		m.meta.NumDelivered = 2
+		c.batch = []*batch{incoming(m)}
+		d = fetch(t, s, 1)[0]
 		requireOK(t, d.Ack(t.Context()))
 		if len(k.data) != 0 {
 			t.Fatal("left a failed Reject's metadata")
@@ -981,4 +990,35 @@ func TestNewSubscription(t *testing.T) {
 	if _, err := NewSubscription(cfg, Subscription{Topic: "orders.created"}); err == nil {
 		t.Fatal("missing group")
 	}
+}
+
+func TestFailedSettlementStopsHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		cfg.AckWait = time.Second
+		s := sourceFor(t, cfg)
+		defer s.Close()
+		for _, op := range []string{"ack", "nak", "cancel"} {
+			m := makeMsg()
+			js.consumers[0].batch = []*batch{incoming(m)}
+			d := fetch(t, s, 1)[0]
+			m.failures[op] = fail
+			switch op {
+			case "ack":
+				requireError(t, d.Ack(t.Context()), fail)
+			case "nak":
+				requireError(t, d.Nack(t.Context(), 0), fail)
+			case "cancel":
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				requireError(t, d.Nack(ctx, 0), context.Canceled)
+			}
+			time.Sleep(2 * cfg.AckWait)
+			synctest.Wait()
+			if m.progress != 0 {
+				t.Fatalf("%s still receiving heartbeats", op)
+			}
+			requireError(t, d.Ack(t.Context()), errInactive)
+		}
+	})
 }
