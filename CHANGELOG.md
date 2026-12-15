@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [nats 0.5.0, outbox 0.3.1, smtp 0.1.1] - 2026-12-15
+
+Released as `nats/v0.5.0`, `outbox/v0.3.1`, `smtp/v0.1.1`.
+
+- Reject invalid or oversized NATS messages, check outbox row counts and preserve SMTP Message-ID on retries.
+
 ## [0.5.0] - 2026-12-15
 
 Released as `v0.5.0`.
