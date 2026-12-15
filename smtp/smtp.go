@@ -112,6 +112,10 @@ type Mail struct {
 	To      string `json:"to"`
 	Subject string `json:"subject"`
 	Text    string `json:"text"`
+	// HTML, when set, is sent with Text as multipart/alternative, for
+	// clients that show HTML; Text remains the version for the others.
+	// It is sent as it is: escape what it quotes.
+	HTML string `json:"html,omitempty"`
 }
 
 // Validate reports a recipient that is not an email address and a missing
@@ -383,8 +387,9 @@ func (p *Publisher) send(ctx context.Context, m Mail, messageID string) error {
 	return nil
 }
 
-// compose writes a plain-text message. Header values are encoded and the
-// subject loses its line breaks, so no value can add a header.
+// compose writes a plain-text message, or a multipart/alternative one when
+// m has HTML. Header values are encoded and the subject loses its line
+// breaks, so no value can add a header.
 func (p *Publisher) compose(to *mail.Address, m Mail, messageID string) []byte {
 	var b bytes.Buffer
 	id := sha256.Sum256([]byte(messageID))
@@ -398,12 +403,30 @@ func (p *Publisher) compose(to *mail.Address, m Mail, messageID string) []byte {
 	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
 	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", hex.EncodeToString(id[:16]), domainOf(p.from.Address))
 	b.WriteString("MIME-Version: 1.0\r\n")
-	b.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
-	b.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
-	qp := quotedprintable.NewWriter(&b)
-	qp.Write([]byte(m.Text)) // Writes line breaks as CRLF.
-	qp.Close()
+	if m.HTML == "" {
+		writePart(&b, "text/plain", m.Text)
+		return b.Bytes()
+	}
+	// The boundary derives from the message ID, and quoted-printable bodies
+	// never contain "--=_" at a line start, so it cannot occur in a part.
+	boundary := "=_" + hex.EncodeToString(id[16:])
+	fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n", boundary)
+	for _, part := range [][2]string{{"text/plain", m.Text}, {"text/html", m.HTML}} {
+		fmt.Fprintf(&b, "--%s\r\n", boundary)
+		writePart(&b, part[0], part[1])
+		b.WriteString("\r\n")
+	}
+	fmt.Fprintf(&b, "--%s--\r\n", boundary)
 	return b.Bytes()
+}
+
+// writePart writes a part's headers and its body in quoted-printable.
+func writePart(b *bytes.Buffer, contentType, body string) {
+	fmt.Fprintf(b, "Content-Type: %s; charset=utf-8\r\n", contentType)
+	b.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+	qp := quotedprintable.NewWriter(b)
+	qp.Write([]byte(body)) // Writes line breaks as CRLF.
+	qp.Close()
 }
 
 func domainOf(address string) string {

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [smtp 0.3.0] - 2026-12-16
+
+Released as `smtp/v0.3.0`.
+
+### Added
+
+- smtp: `Mail.HTML`. A mail with HTML is sent as `multipart/alternative` with its text and HTML parts, both quoted-printable.
+
 ## [nats 0.7.0] - 2026-12-16
 
 Released as `nats/v0.7.0`.

@@ -7,7 +7,10 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/mail"
 	"net/textproto"
@@ -270,6 +273,41 @@ func TestCompose(t *testing.T) {
 	}
 	if _, err := msg.Header.Date(); err != nil {
 		t.Errorf("Date: %v", err)
+	}
+}
+
+func TestComposeHTML(t *testing.T) {
+	p, err := New(Config{Addr: "mail.example.test:25", From: "Shop <no-reply@shop.example>", Security: Plaintext}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := "<p>Grüße, <b>Ada</b></p>\n<p>" + strings.Repeat("y", 100) + "</p>"
+	raw := p.compose(&mail.Address{Address: "ada@example.test"}, Mail{Subject: "Hi", Text: "Grüße, Ada", HTML: html}, "m-1")
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	media, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil || media != "multipart/alternative" {
+		t.Fatalf("Content-Type %q: %v", msg.Header.Get("Content-Type"), err)
+	}
+	r := multipart.NewReader(msg.Body, params["boundary"])
+	want := [][2]string{{"text/plain", "Grüße, Ada"}, {"text/html", strings.ReplaceAll(html, "\n", "\r\n")}}
+	for i, w := range want {
+		part, err := r.NextPart() // Decodes quoted-printable.
+		if err != nil {
+			t.Fatalf("part %d: %v", i, err)
+		}
+		body, _ := io.ReadAll(part)
+		if ct := part.Header.Get("Content-Type"); ct != w[0]+"; charset=utf-8" || string(body) != w[1] {
+			t.Errorf("part %d: %s %q", i, ct, body)
+		}
+	}
+	if _, err := r.NextPart(); err != io.EOF {
+		t.Errorf("a third part: %v", err)
+	}
+	if again := p.compose(&mail.Address{Address: "ada@example.test"}, Mail{Subject: "Hi", Text: "x", HTML: "y"}, "m-1"); !bytes.Contains(again, []byte(params["boundary"])) {
+		t.Error("the boundary is not stable for a message ID")
 	}
 }
 
