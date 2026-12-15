@@ -1,6 +1,7 @@
 package dove
 
 import (
+	"container/heap"
 	"container/list"
 	"context"
 	"errors"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/luminyra/dove/internal/lease"
 	"github.com/luminyra/errs"
-	"github.com/luminyra/memo"
 )
 
 // ErrInFlight indicates a live deduplication lease and carries the code DOVE_IN_FLIGHT.
@@ -113,35 +113,74 @@ func settleContext(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 type claimState struct {
-	owner string
-	done  bool
+	key, owner string
+	expires    time.Time
+	index      int
+	completed  *list.Element
+}
+
+// Keep exactly one heap entry per ID. A zero TTL never expires.
+type expirations []*claimState
+
+func (h expirations) Len() int { return len(h) }
+func (h expirations) Less(i, j int) bool {
+	a, b := h[i].expires, h[j].expires
+	return !a.IsZero() && (b.IsZero() || a.Before(b))
+}
+func (h expirations) Swap(i, j int) { h[i], h[j] = h[j], h[i]; h[i].index = i; h[j].index = j }
+func (h *expirations) Push(x any) {
+	c := x.(*claimState)
+	c.index = len(*h)
+	*h = append(*h, c)
+}
+func (h *expirations) Pop() any {
+	last := len(*h) - 1
+	c := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	return c
+}
+
+func expiry(ttl time.Duration) time.Time {
+	if ttl == 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(ttl)
 }
 
 type memoryDedup struct {
 	mu        sync.Mutex
-	cache     *memo.Cache[string, claimState]
 	capacity  int
-	keys      map[string]*list.Element // nil for a lease; completed IDs are in LRU order
+	keys      map[string]*claimState
+	expires   expirations
 	completed list.List
 }
 
 // NewMemoryDedup creates a bounded, single-process deduplication store.
-// It evicts the least recently used completed ID when full. An evicted ID can
-// be processed again. Live leases are never evicted to make room for other IDs.
+// It reclaims expired IDs first, then the least recently used completed ID.
+// A live lease is never evicted to make room for other IDs.
 func NewMemoryDedup(capacity int) (DedupStore, error) {
-	cache, err := memo.New(memo.Config[string, claimState]{Capacity: capacity, Shards: 1})
-	if err != nil {
-		return nil, err
+	if capacity <= 0 {
+		return nil, errors.New("dove: dedup capacity must be positive")
 	}
-	return &memoryDedup{cache: cache, capacity: capacity, keys: make(map[string]*list.Element)}, nil
+	return &memoryDedup{capacity: capacity, keys: make(map[string]*claimState)}, nil
 }
 
-func (s *memoryDedup) remove(key string) {
-	if el := s.keys[key]; el != nil {
-		s.completed.Remove(el)
+func (s *memoryDedup) remove(c *claimState) {
+	if c.completed != nil {
+		s.completed.Remove(c.completed)
 	}
-	delete(s.keys, key)
-	s.cache.Delete(key)
+	heap.Remove(&s.expires, c.index)
+	delete(s.keys, c.key)
+}
+
+func (s *memoryDedup) lookup(key string) *claimState {
+	c := s.keys[key]
+	if c != nil && !c.expires.IsZero() && !time.Now().Before(c.expires) {
+		s.remove(c)
+		return nil
+	}
+	return c
 }
 
 // Claim acquires a lease or reports a previous completion.
@@ -151,32 +190,23 @@ func (s *memoryDedup) Claim(ctx context.Context, key string, ttl time.Duration) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if v, ok := s.cache.Peek(key); ok {
-		if v.done {
-			s.completed.MoveToBack(s.keys[key])
-			return true, nil
+	if c := s.lookup(key); c != nil {
+		if c.completed == nil {
+			return false, ErrInFlight
 		}
-		return false, ErrInFlight
+		s.completed.MoveToBack(c.completed)
+		return true, nil
 	}
-	if _, stale := s.keys[key]; stale {
-		s.remove(key)
-	}
-	if len(s.keys) == s.capacity {
-		if first := s.completed.Front(); first != nil {
-			s.remove(first.Value.(string))
-		} else {
-			for k := range s.keys {
-				if !s.cache.Has(k) {
-					s.remove(k)
-				}
-			}
-			if len(s.keys) == s.capacity {
-				return false, ErrInFlight
-			}
+	if len(s.keys) == s.capacity && s.lookup(s.expires[0].key) != nil {
+		first := s.completed.Front()
+		if first == nil {
+			return false, ErrInFlight
 		}
+		s.remove(first.Value.(*claimState))
 	}
-	s.keys[key] = nil
-	s.cache.SetWithTTL(key, claimState{owner: lease.Owner(ctx)}, ttl)
+	c := &claimState{key: key, owner: lease.Owner(ctx), expires: expiry(ttl)}
+	s.keys[key] = c
+	heap.Push(&s.expires, c)
 	return false, nil
 }
 
@@ -187,14 +217,14 @@ func (s *memoryDedup) Complete(ctx context.Context, key string, ttl time.Duratio
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	v, ok := s.cache.Peek(key)
-	if !ok || v.owner != lease.Owner(ctx) {
+	c := s.lookup(key)
+	if c == nil || c.owner != lease.Owner(ctx) {
 		return ErrInFlight
 	}
-	if !v.done {
-		v.done = true
-		s.keys[key] = s.completed.PushBack(key)
-		s.cache.SetWithTTL(key, v, ttl)
+	if c.completed == nil {
+		c.completed = s.completed.PushBack(c)
+		c.expires = expiry(ttl)
+		heap.Fix(&s.expires, c.index)
 	}
 	return nil
 }
@@ -206,8 +236,8 @@ func (s *memoryDedup) Release(ctx context.Context, key string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if v, ok := s.cache.Peek(key); ok && !v.done && v.owner == lease.Owner(ctx) {
-		s.remove(key)
+	if c := s.lookup(key); c != nil && c.completed == nil && c.owner == lease.Owner(ctx) {
+		s.remove(c)
 	}
 	return nil
 }

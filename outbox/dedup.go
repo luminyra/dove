@@ -59,12 +59,16 @@ func (s *sqlStore) Claim(ctx context.Context, key string, duration time.Duration
 	if err != nil {
 		return false, err
 	}
-	if n, _ := result.RowsAffected(); n == 0 {
+	if n, err := result.RowsAffected(); err != nil {
+		return false, err
+	} else if n == 0 {
 		result, err = tx.ExecContext(ctx, o.bind("UPDATE "+table+" SET owner=?,done=0,expires=? WHERE claim_key=? AND expires<=?"), owner, expires, id, now.UnixNano())
 		if err != nil {
 			return false, err
 		}
-		if n, _ := result.RowsAffected(); n == 0 {
+		if n, err := result.RowsAffected(); err != nil {
+			return false, err
+		} else if n == 0 {
 			var done int
 			if err := tx.QueryRowContext(ctx, o.bind("SELECT done FROM "+table+" WHERE claim_key=?"), id).Scan(&done); err != nil {
 				return false, err
@@ -92,7 +96,9 @@ func (s *sqlStore) complete(ctx context.Context, w sqlWriter, key string, ttl ti
 	if err != nil {
 		return err
 	}
-	if n, _ := result.RowsAffected(); n != 0 {
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 0 {
 		return nil
 	}
 	// The handler may already have committed CompleteTx. A later owner or

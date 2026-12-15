@@ -505,13 +505,17 @@ func (c *Consumer) settle(ctx context.Context, d Delivery, msg Message, attempt 
 		msg.Headers["dove-original-topic"] = msg.Topic
 		msg.Headers["dove-attempt"] = strconv.Itoa(attempt)
 		msg.Topic = c.cfg.DeadLetterTopic(msg.Topic)
-		for {
+		for retry := 1; ; retry++ {
 			if err := c.cfg.DeadLetter.Publish(ctx, msg); err != nil {
+				if resil.IsStop(err) || errors.Is(err, ErrUnsupported) {
+					log.ErrorContext(ctx, "permanent dead-letter failure, acknowledging without archival", "err", err)
+					return d.Ack(ctx)
+				}
 				log.ErrorContext(ctx, "dead-letter publish failed", "err", err)
 				if c.cfg.Ordering == OrderNone {
 					return d.Nack(ctx, delay)
 				}
-				if waitForRetry(ctx, delay) != nil {
+				if waitForRetry(ctx, c.cfg.Backoff.Backoff(retry)) != nil {
 					return c.interrupted(ctx, d)
 				}
 				continue

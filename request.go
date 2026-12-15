@@ -227,8 +227,12 @@ func (r *Responder) Start(ctx context.Context) error {
 	}
 	// The chain is built once; each call finds its reply slot in the context.
 	h := Handler(func(ctx context.Context, msg Message) error {
+		slot, ok := ctx.Value(replyKey{}).(*atomic.Pointer[Message])
+		if !ok {
+			return errors.New("dove: responder middleware discarded the reply context")
+		}
 		reply, err := r.h(ctx, msg)
-		ctx.Value(replyKey{}).(*atomic.Pointer[Message]).Store(&reply)
+		slot.Store(&reply)
 		return err
 	})
 	for _, m := range slices.Backward(r.cfg.Middleware) {

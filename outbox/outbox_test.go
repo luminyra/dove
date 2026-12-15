@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -393,5 +394,17 @@ func TestQueriesUseIndexes(t *testing.T) {
 		if !strings.Contains(strings.Join(plan, "; "), index) {
 			t.Errorf("%s: plan %v, want %s", query, plan, index)
 		}
+	}
+}
+
+type unsupportedCounts struct{ sqlWriter }
+
+func (unsupportedCounts) ExecContext(context.Context, string, ...any) (sql.Result, error) {
+	return driver.ResultNoRows, nil
+}
+func TestDedupRequiresRowsAffected(t *testing.T) {
+	s := &sqlStore{openOutbox(t)}
+	if err := s.complete(t.Context(), unsupportedCounts{}, "id", time.Minute); err == nil || !strings.Contains(err.Error(), "RowsAffected") {
+		t.Errorf("unexpected error %v", err)
 	}
 }

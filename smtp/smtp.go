@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -248,7 +249,7 @@ func (p *Publisher) handle(ctx context.Context, msg dove.Message) error {
 	if err := json.Unmarshal(msg.Payload, &m); err != nil {
 		return &dropError{err: fmt.Errorf("smtp: unreadable message: %w", err)}
 	}
-	err := p.send(ctx, m)
+	err := p.send(ctx, m, msg.ID)
 	if failed, ok := errors.AsType[*stageError](err); ok {
 		if reply, ok := failed.refusal(); ok {
 			p.logger.DebugContext(ctx, "mail refused by the server", slog.String("id", msg.ID), slog.String("stage", failed.stage),
@@ -314,7 +315,7 @@ func (e *stageError) refusal() (*textproto.Error, bool) {
 	return reply, true
 }
 
-func (p *Publisher) send(ctx context.Context, m Mail) error {
+func (p *Publisher) send(ctx context.Context, m Mail, messageID string) error {
 	to, err := mail.ParseAddress(m.To)
 	if err != nil {
 		return &stageError{stageRcpt, &textproto.Error{Code: 501, Msg: "invalid recipient"}}
@@ -368,7 +369,7 @@ func (p *Publisher) send(ctx context.Context, m Mail) error {
 	if err != nil {
 		return &stageError{stageData, err}
 	}
-	if _, err := w.Write(p.compose(to, m)); err != nil {
+	if _, err := w.Write(p.compose(to, m, messageID)); err != nil {
 		return &stageError{stageData, err}
 	}
 	if err := w.Close(); err != nil {
@@ -384,16 +385,18 @@ func (p *Publisher) send(ctx context.Context, m Mail) error {
 
 // compose writes a plain-text message. Header values are encoded and the
 // subject loses its line breaks, so no value can add a header.
-func (p *Publisher) compose(to *mail.Address, m Mail) []byte {
+func (p *Publisher) compose(to *mail.Address, m Mail, messageID string) []byte {
 	var b bytes.Buffer
-	id := make([]byte, 16)
-	rand.Read(id)
+	id := sha256.Sum256([]byte(messageID))
+	if messageID == "" {
+		rand.Read(id[:])
+	}
 	subject := strings.Join(strings.Fields(m.Subject), " ")
 	fmt.Fprintf(&b, "From: %s\r\n", p.from.String())
 	fmt.Fprintf(&b, "To: %s\r\n", to.String())
 	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", subject))
 	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
-	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", hex.EncodeToString(id), domainOf(p.from.Address))
+	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", hex.EncodeToString(id[:16]), domainOf(p.from.Address))
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
 	b.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")

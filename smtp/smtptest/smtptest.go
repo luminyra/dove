@@ -17,10 +17,11 @@ import (
 // Message is a received email.
 type Message struct {
 	// Hello is the host name the client sent in EHLO or HELO.
-	Hello   string
-	From    string
-	To      []string
-	Subject string
+	Hello     string
+	From      string
+	To        []string
+	Subject   string
+	MessageID string
 	// Text is the decoded body.
 	Text string
 }
@@ -183,6 +184,7 @@ func (s *Server) keep(hello, from string, to []string, data string) {
 	m := Message{Hello: hello, From: from, To: to}
 	if msg, err := mail.ReadMessage(strings.NewReader(data)); err == nil {
 		m.Subject, _ = new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject"))
+		m.MessageID = msg.Header.Get("Message-ID")
 		body, _ := io.ReadAll(quotedprintable.NewReader(msg.Body))
 		m.Text = strings.ReplaceAll(string(body), "\r\n", "\n")
 	}

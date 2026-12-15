@@ -8,7 +8,6 @@ require (
 	github.com/luminyra/conc v0.3.0
 	github.com/luminyra/errs v0.2.0
 	github.com/luminyra/fp v0.3.0
-	github.com/luminyra/memo v0.3.0
 	github.com/luminyra/resil v0.5.0
 	github.com/luminyra/rx v0.3.0
 )

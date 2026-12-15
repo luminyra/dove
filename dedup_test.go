@@ -291,3 +291,29 @@ func TestDedupGroupFromHandlerInfo(t *testing.T) {
 		t.Fatal("owner outside a handler")
 	}
 }
+
+func TestExpiredLeaseBeforeCompletedEviction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := NewMemoryDedup(3)
+		ctx := t.Context()
+		for _, key := range []string{"live", "expired", "done"} {
+			ttl := time.Hour
+			if key == "expired" {
+				ttl = time.Second
+			}
+			if _, err := s.Claim(ctx, key, ttl); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Complete(ctx, "done", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		if _, err := s.Claim(ctx, "next", time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if done, err := s.Claim(ctx, "done", time.Hour); !done || err != nil {
+			t.Fatal("evicted completed ID before expired lease")
+		}
+	})
+}

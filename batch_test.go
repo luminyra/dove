@@ -571,3 +571,31 @@ func newDedupStore(t *testing.T) DedupStore {
 	}
 	return s
 }
+
+func TestDeadLetterTerminalAndBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, stop := range []error{ErrUnsupported, Permanent(errors.New("oversize"))} {
+			for _, order := range []Ordering{OrderNone, OrderByKey} {
+				var times []time.Duration
+				start := time.Now()
+				c := NewConsumer(nil, nil, ConsumerConfig{Ordering: order, Backoff: resil.Retry{Delay: time.Second}, DeadLetter: publishFunc(func(context.Context, ...Message) error {
+					times = append(times, time.Since(start))
+					if order == OrderByKey && len(times) < 3 {
+						return errors.New("temporary")
+					}
+					if len(times) > 3 {
+						return nil
+					}
+					return stop
+				})})
+				d := new(deliveryStub)
+				if err := c.settle(t.Context(), d, Message{}, 1, Permanent(errors.New("invalid"))); err != nil || d.acks != 1 || d.nacks != 0 {
+					t.Errorf("terminal settlement %v %v", d, err)
+				}
+				if order == OrderByKey && !slices.Equal(times, []time.Duration{0, time.Second, 3 * time.Second}) {
+					t.Errorf("retry times %v", times)
+				}
+			}
+		}
+	})
+}

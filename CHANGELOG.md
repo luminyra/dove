@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Check responder contexts and SQL row counts. Index deduplication expirations so a full store can reclaim a slot without scanning live leases.
+
+- Acknowledge and log unpublishable dead letters, back off ordered retries and preserve SMTP Message-ID across retries.
+
 - Mark invalid JetStream topics and oversized publications permanent, including scheduled and atomic messages.
 
 - JetStream stops renewing receipts on failed or canceled settlement so the broker can redeliver them.

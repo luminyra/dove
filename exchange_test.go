@@ -271,3 +271,16 @@ func TestResponderFailedReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResponderLostContext(t *testing.T) {
+	f := &fakeCalls{results: []error{nil}, replies: make(chan dove.Message, 1)}
+	ran := false
+	r := dove.NewResponder(f, func(context.Context, dove.Message) (dove.Message, error) { ran = true; return dove.Message{}, nil }, dove.ResponderConfig{Middleware: []dove.Middleware{func(next dove.Handler) dove.Handler {
+		return func(_ context.Context, m dove.Message) error { return next(context.Background(), m) }
+	}}})
+	requireNoErr(t, r.Start(t.Context()))
+	defer r.Close()
+	if reply := <-f.replies; ran || dove.ReplyError(reply) == nil {
+		t.Fatal("invoked handler without reply slot")
+	}
+}

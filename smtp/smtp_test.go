@@ -260,7 +260,7 @@ func TestCompose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := p.compose(&mail.Address{Address: "ada@example.test"}, Mail{Subject: "Hi", Text: "a\nb"})
+	raw := p.compose(&mail.Address{Address: "ada@example.test"}, Mail{Subject: "Hi", Text: "a\nb"}, "")
 	msg, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
@@ -458,4 +458,21 @@ func isPermanent(err error) bool {
 	_, dropped := errors.AsType[*dropError](err)
 	_, direct := err.(*dropError)
 	return dropped && !direct && strings.HasSuffix(fmt.Sprintf("%T", err), "stopError")
+}
+
+func TestRetryMessageID(t *testing.T) {
+	server := smtptest.Start(t)
+	p, err := New(Config{Addr: server.Addr, From: "a@example.test", Security: Plaintext}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"abc", "abc", "different", "", ""} {
+		if err := p.Publish(t.Context(), message(t, id, Mail{To: "b@example.test", Subject: "retry", Text: "hello"})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := server.Messages()
+	if m[0].MessageID == "" || m[0].MessageID != m[1].MessageID || m[0].MessageID == m[2].MessageID || m[3].MessageID == m[4].MessageID {
+		t.Error("unstable Message-ID")
+	}
 }
