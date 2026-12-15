@@ -123,7 +123,7 @@ their actual delivery and transaction semantics.
 
 Open the NATS connection with `nats.Connect`. It reconnects for as long as
 the connection is open and logs disconnections, reconnections and
-asynchronous errors. `nats.Connection` carries `yaml` and `env` tags, so a
+asynchronous errors. `nats.Connection` carries `toml` and `env` tags, so a
 service can put it in its conf configuration:
 
 ```go

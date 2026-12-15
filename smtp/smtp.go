@@ -51,24 +51,24 @@ const (
 )
 
 // Config locates the mail server. Its tags let github.com/luminyra/conf and
-// YAML decoders fill it.
+// TOML decoders fill it.
 type Config struct {
 	// Addr is host:port.
-	Addr string `yaml:"addr" json:"addr" env:"ADDR" required:"true" usage:"mail server host:port"`
+	Addr string `toml:"addr" json:"addr" env:"ADDR" required:"true" usage:"mail server host:port"`
 	// Security defaults to StartTLS.
-	Security Security `yaml:"security" json:"security" env:"SECURITY" default:"starttls" usage:"starttls, tls or none"`
+	Security Security `toml:"security" json:"security" env:"SECURITY" default:"starttls" usage:"starttls, tls or none"`
 	// Username, when set, logs in with PLAIN authentication, which net/smtp
 	// allows only over TLS or to localhost.
-	Username string `yaml:"username" json:"username" env:"USERNAME" usage:"SMTP login; empty sends without one"`
-	Password string `yaml:"password" json:"password" env:"PASSWORD" secret:"true" usage:"SMTP password"`
+	Username string `toml:"username" json:"username" env:"USERNAME" usage:"SMTP login; empty sends without one"`
+	Password string `toml:"password" json:"password" env:"PASSWORD" secret:"true" usage:"SMTP password"`
 	// From is the sender, such as "Shop <no-reply@shop.example>".
-	From string `yaml:"from" json:"from" env:"FROM" required:"true" usage:"sender, such as Shop <no-reply@shop.example>"`
+	From string `toml:"from" json:"from" env:"FROM" required:"true" usage:"sender, such as Shop <no-reply@shop.example>"`
 	// Timeout bounds each delivery. Zero means 30 seconds.
-	Timeout time.Duration `yaml:"timeout" json:"timeout" env:"TIMEOUT" default:"30s" usage:"time allowed for one delivery"`
+	Timeout time.Duration `toml:"timeout" json:"timeout" env:"TIMEOUT" default:"30s" usage:"time allowed for one delivery"`
 	// LocalName is the host name sent in EHLO. Empty means the machine's
 	// host name, or localhost when it has none. Servers that check it want
 	// a name that resolves to the sending address.
-	LocalName string `yaml:"local_name" json:"local_name" env:"LOCAL_NAME" usage:"host name sent in EHLO; empty uses the machine's"`
+	LocalName string `toml:"local_name" json:"local_name" env:"LOCAL_NAME" usage:"host name sent in EHLO; empty uses the machine's"`
 }
 
 // Validate reports every malformed setting. A missing address or sender is

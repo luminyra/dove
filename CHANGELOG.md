@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [nats 0.7.0] - 2026-12-16
+
+Released as `nats/v0.7.0`.
+
+### Changed
+
+- nats: `Connection` carries `toml` tags instead of `yaml` tags.
+
+## [outbox 0.4.0] - 2026-12-16
+
+Released as `outbox/v0.4.0`.
+
+### Changed
+
+- outbox: `Config` and `RelayConfig` carry `toml` tags instead of `yaml` tags.
+
+## [smtp 0.2.0] - 2026-12-16
+
+Released as `smtp/v0.2.0`.
+
+### Changed
+
+- smtp: `Config` carries `toml` tags instead of `yaml` tags.
+
 ## [nats 0.6.0] - 2026-12-15
 
 Released as `nats/v0.6.0`.

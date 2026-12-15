@@ -11,9 +11,9 @@ import (
 // embed in a configuration struct read by conf.
 type Connection struct {
 	// URL is the NATS server URL, or several separated by commas.
-	URL string `yaml:"url" env:"URL" default:"nats://127.0.0.1:4222"`
+	URL string `toml:"url" env:"URL" default:"nats://127.0.0.1:4222"`
 	// CredsFile is a NATS credentials file (JWT and NKey seed).
-	CredsFile string `yaml:"creds_file" env:"CREDS_FILE"`
+	CredsFile string `toml:"creds_file" env:"CREDS_FILE"`
 }
 
 // ConnectOptions are the parts of a connection that come from the program

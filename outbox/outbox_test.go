@@ -354,8 +354,8 @@ func TestCompleteTxDefaultsToTheHandledMessage(t *testing.T) {
 func TestConfigTags(t *testing.T) {
 	for _, typ := range []reflect.Type{reflect.TypeFor[Config](), reflect.TypeFor[RelayConfig]()} {
 		for f := range typ.Fields() {
-			env, yaml := f.Tag.Get("env"), f.Tag.Get("yaml")
-			if env == "" || yaml == "" || f.Tag.Get("json") != yaml || (env == "-") != (yaml == "-") {
+			env, tomlKey := f.Tag.Get("env"), f.Tag.Get("toml")
+			if env == "" || tomlKey == "" || f.Tag.Get("json") != tomlKey || (env == "-") != (tomlKey == "-") {
 				t.Errorf("%s.%s tags %q", typ.Name(), f.Name, f.Tag)
 			}
 		}
