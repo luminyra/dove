@@ -1,4 +1,4 @@
-<img align="right" src="https://images.luminyra.dev/luminyra/github/dove/logo-v4.webp" alt="A dove carrying a letter." width="96" height="96">
+<img align="right" src="https://images.luminyra.dev/luminyra/github/dove/logo-v5.webp" alt="A flying dove carrying a sealed letter." width="96" height="96">
 
 # dove
 
