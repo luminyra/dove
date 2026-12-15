@@ -574,7 +574,7 @@ func newDedupStore(t *testing.T) DedupStore {
 
 func TestDeadLetterTerminalAndBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		for _, stop := range []error{ErrUnsupported, Permanent(errors.New("oversize"))} {
+		for _, stop := range []error{ErrUnsupported, Permanent(errors.New("invalid topic")), Permanent(ErrTooLarge)} {
 			for _, order := range []Ordering{OrderNone, OrderByKey} {
 				var times []time.Duration
 				start := time.Now()
@@ -589,7 +589,11 @@ func TestDeadLetterTerminalAndBackoff(t *testing.T) {
 					return stop
 				})})
 				d := new(deliveryStub)
-				if err := c.settle(t.Context(), d, Message{}, 1, Permanent(errors.New("invalid"))); err != nil || d.acks != 1 || d.nacks != 0 {
+				wantAck := 0
+				if errors.Is(stop, ErrTooLarge) {
+					wantAck = 1
+				}
+				if err := c.settle(t.Context(), d, Message{Topic: "orders"}, 1, Permanent(errors.New("invalid"))); err != nil || d.acks != wantAck || d.nacks != 1-wantAck || c.DeadLetterDrops() != uint64(wantAck) || (wantAck == 0 && d.delay != time.Second) {
 					t.Errorf("terminal settlement %v %v", d, err)
 				}
 				if order == OrderByKey && !slices.Equal(times, []time.Duration{0, time.Second, 3 * time.Second}) {
@@ -598,4 +602,31 @@ func TestDeadLetterTerminalAndBackoff(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDeadLetterValidationAndHeader(t *testing.T) {
+	m := NewMemory()
+	src := testSubscribe(t, m, "orders", "p")
+	defer src.Close()
+	c := NewConsumer(src, func(context.Context, Message) error { return nil }, ConsumerConfig{
+		DeadLetterTopic: func(string) string { return "bad..topic" },
+		DeadLetter: publishFunc(func(_ context.Context, msg ...Message) error {
+			if got := msg[0].Headers["dove-error"]; got != "  "+strings.Repeat("坏", 340) {
+				t.Fatalf("header %q", got)
+			}
+			return nil
+		})})
+	if err := c.Start(t.Context()); err == nil {
+		t.Fatal("accepted invalid destination")
+	}
+	d := new(deliveryStub)
+	msg := Message{Topic: "orders"}
+	failure := Permanent(errors.New("\r\n" + strings.Repeat("坏", 500)))
+	if err := c.settle(t.Context(), d, msg, 1, failure); err != nil || d.nacks != 1 || d.delay <= 0 || d.acks != 0 {
+		t.Fatal(d, err)
+	}
+	c.cfg.DeadLetterTopic = func(string) string { return "valid" }
+	if err := c.settle(t.Context(), d, msg, 2, failure); err != nil || d.acks != 1 {
+		t.Fatal(d, err)
+	}
 }

@@ -1,6 +1,7 @@
 package dove
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,8 +11,11 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/luminyra/conc"
 	"github.com/luminyra/dove/internal/ownership"
@@ -84,22 +88,23 @@ type ConsumerConfig struct {
 // ErrUnsupported. A source that reports its closing with another error is
 // retried until the consumer is shut down; see Source.
 type Consumer struct {
-	src          Source
-	h            Handler
-	batch        BatchHandler
-	maxSize      int
-	maxWait      time.Duration
-	sourceInfo   SourceInfo
-	rejectWarn   sync.Once
-	cfg          ConsumerConfig
-	done         chan struct{}
-	closeSource  func() error
-	mu           sync.Mutex
-	started      bool
-	stopped      bool
-	stopFetch    context.CancelCauseFunc
-	stopHandlers context.CancelFunc
-	err          error
+	src             Source
+	h               Handler
+	batch           BatchHandler
+	maxSize         int
+	maxWait         time.Duration
+	sourceInfo      SourceInfo
+	rejectWarn      sync.Once
+	deadLetterDrops atomic.Uint64
+	cfg             ConsumerConfig
+	done            chan struct{}
+	closeSource     func() error
+	mu              sync.Mutex
+	started         bool
+	stopped         bool
+	stopFetch       context.CancelCauseFunc
+	stopHandlers    context.CancelFunc
+	err             error
 }
 
 // NewConsumer constructs a single-use consumer. Start validates the configuration.
@@ -155,6 +160,15 @@ func (c *Consumer) Start(ctx context.Context) error {
 			return unsupported("key-order")
 		}
 	}
+	if src, ok := c.src.(DescribedSource); ok {
+		c.sourceInfo = src.Describe()
+	}
+	if c.cfg.DeadLetter != nil {
+		sample := strings.NewReplacer("*", "sample", ">", "sample").Replace(c.sourceInfo.Topic)
+		if !validDestination(c.cfg.DeadLetterTopic(cmp.Or(sample, "topic"))) {
+			return errors.New("dove: invalid dead-letter topic")
+		}
+	}
 	if c.h != nil {
 		for _, m := range c.cfg.Middleware {
 			if m == nil {
@@ -169,9 +183,6 @@ func (c *Consumer) Start(ctx context.Context) error {
 			}
 		}
 		c.h = h
-	}
-	if src, ok := c.src.(DescribedSource); ok {
-		c.sourceInfo = src.Describe()
 	}
 	base := context.WithoutCancel(ctx)
 	fetch, stopFetch := context.WithCancelCause(base)
@@ -467,6 +478,29 @@ func releaseIfRevoked(ctx context.Context, d Delivery, err error) error {
 	return err
 }
 
+// DeadLetterDrops counts originals acknowledged after ErrTooLarge prevented archival.
+func (c *Consumer) DeadLetterDrops() uint64 { return c.deadLetterDrops.Load() }
+
+func validDestination(s string) bool {
+	return s != "" && !strings.ContainsAny(s, "*> \t\r\n\x00") && !slices.Contains(strings.Split(s, "."), "")
+}
+
+func errorHeader(s string) string {
+	const limit = 1024
+	var b strings.Builder
+	b.Grow(min(len(s), limit))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == 0 {
+			r = ' '
+		}
+		if b.Len()+utf8.RuneLen(r) > limit {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // settle acknowledges, redelivers or dead-letters d, whose message is msg.
 func (c *Consumer) settle(ctx context.Context, d Delivery, msg Message, attempt int, err error) (result error) {
 	defer func() { result = releaseIfRevoked(ctx, d, result) }()
@@ -498,21 +532,26 @@ func (c *Consumer) settle(ctx context.Context, d Delivery, msg Message, attempt 
 		if msg.Headers == nil {
 			msg.Headers = make(map[string]string)
 		}
-		msg.Headers["dove-error"] = err.Error()
+		msg.Headers["dove-error"] = errorHeader(err.Error())
 		if code, ok := errs.Code.From(err); ok {
 			msg.Headers["dove-error-code"] = code
 		}
 		msg.Headers["dove-original-topic"] = msg.Topic
 		msg.Headers["dove-attempt"] = strconv.Itoa(attempt)
 		msg.Topic = c.cfg.DeadLetterTopic(msg.Topic)
+		if !validDestination(msg.Topic) {
+			log.ErrorContext(ctx, "invalid dead-letter topic", "destination", msg.Topic)
+			return d.Nack(ctx, delay)
+		}
 		for retry := 1; ; retry++ {
 			if err := c.cfg.DeadLetter.Publish(ctx, msg); err != nil {
-				if resil.IsStop(err) || errors.Is(err, ErrUnsupported) {
-					log.ErrorContext(ctx, "permanent dead-letter failure, acknowledging without archival", "err", err)
+				if errors.Is(err, ErrTooLarge) {
+					c.deadLetterDrops.Add(1)
+					log.ErrorContext(ctx, "dead letter too large, acknowledging without archival", "err", err)
 					return d.Ack(ctx)
 				}
 				log.ErrorContext(ctx, "dead-letter publish failed", "err", err)
-				if c.cfg.Ordering == OrderNone {
+				if c.cfg.Ordering == OrderNone || resil.IsStop(err) || errors.Is(err, ErrUnsupported) {
 					return d.Nack(ctx, delay)
 				}
 				if waitForRetry(ctx, c.cfg.Backoff.Backoff(retry)) != nil {

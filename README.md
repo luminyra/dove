@@ -38,7 +38,7 @@ so a repeated delivery cannot charge twice.
 The consumer acknowledges a successful handler. Errors and panics trigger
 redelivery after `resil.Retry.Backoff`. A permanent error or the last attempt
 publishes to `<topic>.dlq`, preserving the ID, payload, and headers and adding
-`dove-original-topic`, `dove-error`, and `dove-attempt`. Transient publication failures retry with backoff, in place for ordered consumers. On a permanent failure or `ErrUnsupported`, the consumer logs an error and acknowledges the original without saving a dead letter. Without a
+`dove-original-topic`, `dove-error`, and `dove-attempt`. Transient publication failures retry with backoff, in place for ordered consumers. Start validates DeadLetterTopic against the source topic (a sample for unknown or wildcard topics). The consumer checks every destination again at delivery. Invalid topics and permanent publish failures delay redelivery with Nack. The dove-error header is single-line UTF-8 capped at 1 KiB. Only ErrTooLarge after truncation drops the original with an error log and increments Consumer.DeadLetterDrops(). Without a
 dead-letter publisher, the consumer logs the exhausted delivery and acknowledges
 it. Use `dove.LogAttrs` with an obs log handler to include the topic, message ID,
 attempt, group and, when available, `messaging.system`.

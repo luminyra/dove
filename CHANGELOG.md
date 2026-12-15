@@ -4,7 +4,7 @@
 
 - Check responder contexts and SQL row counts. Index deduplication expirations so a full store can reclaim a slot without scanning live leases.
 
-- Acknowledge and log unpublishable dead letters, back off ordered retries and preserve SMTP Message-ID across retries.
+- Validate dead-letter topics at startup and retry invalid routes and permanent publish failures. Cap dove-error at 1 KiB and count only oversized drops. Back off ordered retries and preserve SMTP Message-ID across retries.
 
 - Mark invalid JetStream topics and oversized publications permanent, including scheduled and atomic messages.
 
