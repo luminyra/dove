@@ -8,8 +8,8 @@ cleanup() {
     if [ -n "$my" ]; then docker rm -fv "$my" >/dev/null; fi
 }
 trap cleanup EXIT
-pg=$(docker run -d --rm -e POSTGRES_PASSWORD=test -e POSTGRES_DB=outbox -p 127.0.0.1::5432 postgres:17-alpine)
-my=$(docker run -d --rm -e MYSQL_ROOT_PASSWORD=test -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=outbox -p 127.0.0.1::3306 mysql:8.4)
+pg=$(docker run -d --rm -e POSTGRES_PASSWORD=test -e POSTGRES_DB=outbox -p 127.0.0.1::5432 postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328)
+my=$(docker run -d --rm -e MYSQL_ROOT_PASSWORD=test -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=outbox -p 127.0.0.1::3306 mysql:8.4.13@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac)
 pg_host=$(docker port "$pg" 5432/tcp)
 my_host=$(docker port "$my" 3306/tcp)
 attempts=90
