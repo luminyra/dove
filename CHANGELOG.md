@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [nats 0.6.0] - 2026-12-15
+
+Released as `nats/v0.6.0`.
+
+### Added
+
+- nats: `Connect`, `Connection` and `ConnectOptions` open a service's NATS connection with unlimited reconnects, credentials and logged disconnects, reconnects and asynchronous errors, replacing the copies in ward, weir, pier and lark.
+
 ## [nats 0.5.0, outbox 0.3.1, smtp 0.1.1] - 2026-12-15
 
 Released as `nats/v0.5.0`, `outbox/v0.3.1`, `smtp/v0.1.1`.

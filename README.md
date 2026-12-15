@@ -120,6 +120,16 @@ the root, NATS and outbox modules. The `integration-nats` and
 `integration-outbox` targets start disposable Docker servers and exercise
 their actual delivery and transaction semantics.
 
+
+Open the NATS connection with `nats.Connect`. It reconnects for as long as
+the connection is open and logs disconnections, reconnections and
+asynchronous errors. `nats.Connection` carries `yaml` and `env` tags, so a
+service can put it in its conf configuration:
+
+```go
+conn, err := nats.Connect(cfg.NATS, nats.ConnectOptions{Name: "orders", Logger: logger})
+```
+
 ## Push to a node
 
 Some hops need speed more than durability, such as pushing a chat message to
