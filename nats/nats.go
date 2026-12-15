@@ -221,6 +221,9 @@ func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 	for _, m := range msgs {
 		var info *jetstream.StreamConfig
 		if m.DeliverAt.After(time.Now()) {
+			if !validSubject(m.Topic) {
+				return errInvalidTopic
+			}
 			name, err := p.js.StreamNameBySubject(ctx, m.Topic)
 			if err != nil {
 				return err
@@ -259,10 +262,17 @@ func (b *broker) prepare(ms []dove.Message) ([]*natsgo.Msg, error) {
 	})
 }
 
+func publishError(err error) error {
+	if errors.Is(err, natsgo.ErrMaxPayload) {
+		return tooLarge("message", err)
+	}
+	return err
+}
+
 func publish(ctx context.Context, js jetstream.JetStream, raw []*natsgo.Msg) error {
 	for _, msg := range raw {
 		if _, err := js.PublishMsg(ctx, msg); err != nil {
-			return err
+			return publishError(err)
 		}
 	}
 	return nil
@@ -324,9 +334,11 @@ func decode(h natsgo.Header, data []byte) dove.Message {
 	return m
 }
 
+var errInvalidTopic = dove.Permanent(errors.New("dove/nats: invalid topic"))
+
 func wireMessage(m dove.Message, parts int, info *jetstream.StreamConfig) (*natsgo.Msg, error) {
 	if !validSubject(m.Topic) {
-		return nil, errors.New("dove/nats: invalid topic")
+		return nil, errInvalidTopic
 	}
 	dest := m.Topic
 	if parts > 0 {

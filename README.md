@@ -82,7 +82,7 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
 - **Memory** keeps topic history in process and supports consumer groups and
   delayed redelivery. Storage lasts for the lifetime of the broker.
 - **NATS JetStream** opens an existing stream with `nats.NewBroker`. Enable
-  `AllowMsgSchedules` for server-side delivery schedules. Ordinary publications
+  `AllowMsgSchedules` for server-side delivery schedules. Invalid topics and messages exceeding the server payload limit fail permanently. Oversized messages also match `dove.ErrTooLarge`. Ordinary publications
   deduplicate each topic and message ID within the stream's duplicate window.
   Numbered partition subjects and renewable KV claims keep one replica per
   active key. Configure the same partition count on each replica. An

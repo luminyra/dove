@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Mark invalid JetStream topics and oversized publications permanent, including scheduled and atomic messages.
+
 - JetStream stops renewing receipts on failed or canceled settlement so the broker can redeliver them.
 
 ## [outbox 0.3.0] - 2026-12-15

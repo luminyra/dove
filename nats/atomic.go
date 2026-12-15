@@ -50,7 +50,7 @@ func (b *broker) PublishAtomic(ctx context.Context, ms ...dove.Message) error {
 		reply, err := b.atomicRequest(timeout, msg)
 		cancel()
 		if err != nil {
-			return err
+			return publishError(err)
 		}
 		if !final && len(reply.Data) == 0 {
 			continue

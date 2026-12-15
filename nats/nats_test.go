@@ -1022,3 +1022,19 @@ func TestFailedSettlementStopsHeartbeat(t *testing.T) {
 		}
 	})
 }
+
+func TestPermanentPublicationFailures(t *testing.T) {
+	js, _ := fixture()
+	p := NewPublisher(js)
+	js.failures["subject"] = fail
+	for _, when := range []time.Time{{}, time.Now().Add(time.Hour)} {
+		if err := p.Publish(t.Context(), dove.Message{Topic: "invalid.*", DeliverAt: when}); !permanent(err) {
+			t.Errorf("invalid topic: %v", err)
+		}
+	}
+	js.failures["publish"] = natsgo.ErrMaxPayload
+	err := p.Publish(t.Context(), dove.Message{Topic: "orders"})
+	if !permanent(err) || !errors.Is(err, dove.ErrTooLarge) || !errors.Is(err, natsgo.ErrMaxPayload) {
+		t.Errorf("size: %v", err)
+	}
+}

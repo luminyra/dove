@@ -63,6 +63,10 @@ func TestNativeBatches(t *testing.T) {
 	}
 	b.atomicRequest = func(context.Context, *natsgo.Msg) (*natsgo.Msg, error) { return nil, fail }
 	requireError(t, b.PublishAtomic(t.Context(), a, bmsg), fail)
+	b.atomicRequest = func(context.Context, *natsgo.Msg) (*natsgo.Msg, error) { return nil, natsgo.ErrMaxPayload }
+	if err := b.PublishAtomic(t.Context(), a); !permanent(err) || !errors.Is(err, dove.ErrTooLarge) {
+		t.Fatal(err)
+	}
 	requireOK(t, b.Close())
 	requireError(t, b.PublishAtomic(t.Context(), a), io.ErrClosedPipe)
 }
