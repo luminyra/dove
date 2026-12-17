@@ -3,7 +3,7 @@ module github.com/luminyra/dove
 go 1.27
 
 require (
-	github.com/luminyra/codec v0.4.0
+	github.com/luminyra/codec v0.5.0
 	github.com/luminyra/coll v0.1.2
 	github.com/luminyra/conc v0.4.0
 	github.com/luminyra/errs v0.2.0

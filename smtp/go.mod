@@ -8,7 +8,7 @@ require (
 )
 
 require (
-	github.com/luminyra/codec v0.4.0 // indirect
+	github.com/luminyra/codec v0.5.0 // indirect
 	github.com/luminyra/coll v0.1.2 // indirect
 	github.com/luminyra/conc v0.4.0 // indirect
 	github.com/luminyra/errs v0.2.0 // indirect
