@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/luminyra/coll"
 	"github.com/luminyra/dove"
@@ -69,6 +70,7 @@ type RelayConfig struct {
 	// removes it. Either way the messages after it are forwarded.
 	DeadLetter dove.Publisher `toml:"-" json:"-" env:"-"`
 	// DeadLetterTopic maps the original topic to a dead-letter topic. Nil appends ".dlq".
+	// With a DeadLetter, Start fails if it maps "topic" to an invalid topic.
 	DeadLetterTopic func(topic string) string `toml:"-" json:"-" env:"-"`
 	// Claimer optionally elects one replica to perform each hourly cleanup.
 	Claimer tick.Claimer `toml:"-" json:"-" env:"-"`
@@ -143,6 +145,10 @@ func (o *Outbox) Relay(pub dove.Publisher, cfg RelayConfig) *Relay {
 	}
 	if err := cfg.Retry.Validate(); err != nil {
 		r.setupErr = fmt.Errorf("outbox: invalid relay configuration: %w", err)
+		return r
+	}
+	if cfg.DeadLetter != nil && !validDestination(cfg.DeadLetterTopic("topic")) {
+		r.setupErr = errors.New("outbox: invalid dead-letter topic")
 		return r
 	}
 	r.scheduler.Logger = cfg.Logger
@@ -507,7 +513,7 @@ func (r *Relay) forward(ctx context.Context, row record) outcome {
 	if dl.Headers == nil {
 		dl.Headers = make(map[string]string)
 	}
-	dl.Headers["dove-error"] = res.err.Error()
+	dl.Headers["dove-error"] = errorHeader(res.err.Error())
 	if code, ok := errs.Code.From(res.err); ok {
 		dl.Headers["dove-error-code"] = code
 	}
@@ -672,4 +678,30 @@ func scheduled(ctx context.Context, now time.Time) time.Time {
 		}
 	}
 	return now
+}
+
+// validDestination mirrors dove's check of a consumer's dead-letter topic.
+// It and errorHeader are copied because outbox depends on a released dove,
+// which has no package that shares them.
+func validDestination(s string) bool {
+	return s != "" && !strings.ContainsAny(s, "*> \t\r\n\x00") && !slices.Contains(strings.Split(s, "."), "")
+}
+
+// errorHeader mirrors dove's sanitizing of a dead letter's dove-error header:
+// CR, LF and NUL, such as errors.Join's newlines, become spaces, and the value
+// is cut to at most 1 KiB.
+func errorHeader(s string) string {
+	const limit = 1024
+	var b strings.Builder
+	b.Grow(min(len(s), limit))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == 0 {
+			r = ' '
+		}
+		if b.Len()+utf8.RuneLen(r) > limit {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }

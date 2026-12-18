@@ -347,6 +347,28 @@ func TestDeadLetterFailureRetries(t *testing.T) {
 	}
 }
 
+// A dead letter's dove-error header is one line of at most 1 KiB, and an
+// invalid dead-letter topic is refused at start.
+func TestDeadLetterValidationAndHeader(t *testing.T) {
+	o := openOutbox(t)
+	dl := &deadLetters{}
+	if err := o.Relay(dove.NewMemory(), RelayConfig{DeadLetter: dl, DeadLetterTopic: func(string) string { return "bad..topic" }}).Start(t.Context()); err == nil {
+		t.Fatal("accepted invalid dead-letter topic")
+	}
+	stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k", ID: "poison"})
+	cause := dove.Permanent(errors.Join(errors.New("first\r\nsecond"), errors.New(strings.Repeat("坏", 400))))
+	r := o.Relay(relaySinkFunc(func(context.Context, ...dove.Message) error { return cause }), RelayConfig{DeadLetter: dl, Retry: resil.Retry{Attempts: 1}})
+	if err := r.poll(t.Context()); !errors.Is(err, cause) {
+		t.Fatal(err)
+	}
+	if len(dl.msgs) != 1 {
+		t.Fatal(dl.msgs)
+	}
+	if got, want := dl.msgs[0].Headers["dove-error"], "first  second "+strings.Repeat("坏", 336); got != want {
+		t.Fatalf("header %q", got)
+	}
+}
+
 // Without a dead-letter publisher a dead letter stays in the table, marked
 // dead and logged; it no longer holds back its key, and cleanup keeps it.
 func TestDeadLettersKeptInTheTable(t *testing.T) {
