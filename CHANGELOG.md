@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [outbox 0.4.1] - 2026-12-18
+
+Released as `outbox/v0.4.1`.
+
 ### Fixed
 
 - outbox: a dead letter's `dove-error` header has CR, LF and NUL replaced by spaces and is cut to 1 KiB, as `dove.Consumer` does, so an `errors.Join` error no longer puts newlines in a header. With a `DeadLetter`, `Relay.Start` refuses a `DeadLetterTopic` that maps to an invalid topic.
