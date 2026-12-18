@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [outbox 0.4.2] - 2026-12-18
+
+Released as `outbox/v0.4.2`.
+
 ### Changed
 
 - outbox: PostgreSQL placeholders are numbered by a small lexer instead of a regular expression, leaving a `?` in a string literal, quoted identifier or comment alone.
