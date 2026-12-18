@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- outbox: `Config.Table` may be qualified by a schema on PostgreSQL and MySQL, such as `orders.dove_outbox`. The lane and deduplication tables share the schema, and indexes are named after the unqualified table.
+
 ## [outbox 0.4.2] - 2026-12-18
 
 Released as `outbox/v0.4.2`.

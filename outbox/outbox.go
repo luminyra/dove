@@ -37,8 +37,11 @@ const (
 //
 // Its tags let github.com/luminyra/conf and TOML or JSON decoders fill it.
 type Config struct {
-	// Table defaults to dove_outbox. Use the same table prefix when applying Schema.
-	Table string `toml:"table" json:"table" env:"TABLE" default:"dove_outbox" usage:"outbox table name and prefix of its other tables"`
+	// Table defaults to dove_outbox. Use the same table prefix when applying
+	// Schema. It may be qualified by a schema, such as orders.dove_outbox, on
+	// PostgreSQL and MySQL; the other tables then share the schema, and the
+	// indexes are named after the unqualified name.
+	Table string `toml:"table" json:"table" env:"TABLE" default:"dove_outbox" usage:"outbox table name and prefix of its other tables, optionally schema-qualified"`
 	// Dialect must match the connection's SQL engine.
 	Dialect Dialect `toml:"dialect" json:"dialect" env:"DIALECT" required:"true" usage:"SQL engine: postgres, mysql or sqlite"`
 }
@@ -68,10 +71,29 @@ func New(db *sql.DB, cfg Config) (*Outbox, error) {
 	if cfg.Table == "" {
 		cfg.Table = "dove_outbox"
 	}
-	if !identifier.MatchString(cfg.Table) {
+	if !validTable(cfg.Table) || cfg.Dialect == SQLite && strings.Contains(cfg.Table, ".") {
 		return nil, errors.New("outbox: invalid table identifier")
 	}
 	return &Outbox{db: db, table: cfg.Table, dialect: cfg.Dialect}, nil
+}
+
+// validTable accepts an identifier, optionally qualified by a schema.
+func validTable(table string) bool {
+	schema, name, qualified := strings.Cut(table, ".")
+	if !qualified {
+		return identifier.MatchString(table)
+	}
+	return identifier.MatchString(schema) && identifier.MatchString(name)
+}
+
+// unqualified returns table without its schema, to name indexes, which
+// live in the schema of their table.
+func unqualified(table string) string {
+	_, name, qualified := strings.Cut(table, ".")
+	if !qualified {
+		return table
+	}
+	return name
 }
 
 // Wake makes every running relay of this outbox poll now instead of at its
@@ -141,9 +163,9 @@ func schema(d Dialect, table string) []string {
 	// indexes, reads a lane's batch by (lane,sent,seq) and discovers lanes
 	// and cleans up by (sent,dead,lane,seq). It needs the indexes in CREATE
 	// TABLE for idempotent migrations.
-	indexes := ""
+	indexes, index := "", unqualified(table)
 	if d == MySQL {
-		indexes = ", INDEX " + table + "_pending(lane,sent,seq), INDEX " + table + "_unsent(sent,dead,lane,seq)"
+		indexes = ", INDEX " + index + "_pending(lane,sent,seq), INDEX " + index + "_unsent(sent,dead,lane,seq)"
 	}
 	stmts := []string{
 		"CREATE TABLE IF NOT EXISTS " + table + "_lanes (lane INTEGER PRIMARY KEY, owner VARCHAR(64) NULL, expires BIGINT NOT NULL DEFAULT 0)",
@@ -152,8 +174,8 @@ func schema(d Dialect, table string) []string {
 	}
 	if d != MySQL {
 		stmts = append(stmts,
-			"CREATE INDEX IF NOT EXISTS "+table+"_unsent ON "+table+"(lane,seq) WHERE sent IS NULL AND dead IS NULL",
-			"CREATE INDEX IF NOT EXISTS "+table+"_sent ON "+table+"(sent)")
+			"CREATE INDEX IF NOT EXISTS "+index+"_unsent ON "+table+"(lane,seq) WHERE sent IS NULL AND dead IS NULL",
+			"CREATE INDEX IF NOT EXISTS "+index+"_sent ON "+table+"(sent)")
 	}
 	return append(stmts, "CREATE TABLE IF NOT EXISTS "+table+"_dedup (claim_key CHAR(64) PRIMARY KEY, owner VARCHAR(64) NOT NULL, done INTEGER NOT NULL, expires BIGINT NOT NULL)")
 }

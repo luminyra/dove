@@ -51,8 +51,28 @@ func TestSchemaAndConfig(t *testing.T) {
 	if _, err := New(o.db, Config{}); err == nil || Schema("") != "" {
 		t.Fatal("accepted unknown dialect")
 	}
-	if _, err := New(o.db, Config{Dialect: SQLite, Table: "a;DROP"}); err == nil {
-		t.Fatal("accepted SQL as identifier")
+	for _, table := range []string{"a;DROP", "a.b.c", ".a", "a.", "a.b;DROP"} {
+		if _, err := New(o.db, Config{Dialect: Postgres, Table: table}); err == nil {
+			t.Fatalf("accepted %q as identifier", table)
+		}
+	}
+	if _, err := New(o.db, Config{Dialect: SQLite, Table: "main.outbox"}); err == nil {
+		t.Fatal("accepted a schema-qualified SQLite table")
+	}
+	for _, d := range []Dialect{Postgres, MySQL} {
+		qualified, err := New(o.db, Config{Dialect: d, Table: "orders.dove_outbox"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ddl := strings.Join(qualified.Schema(), ";")
+		for _, want := range []string{"orders.dove_outbox_lanes", "orders.dove_outbox_dedup", "dove_outbox_unsent"} {
+			if !strings.Contains(ddl, want) {
+				t.Fatalf("%s schema lacks %s: %s", d, want, ddl)
+			}
+		}
+		if strings.Contains(ddl, "INDEX orders.") || strings.Contains(ddl, "EXISTS orders.dove_outbox_unsent") {
+			t.Fatalf("%s schema qualifies an index name: %s", d, ddl)
+		}
 	}
 	for _, d := range []Dialect{SQLite, Postgres, MySQL} {
 		if !strings.Contains(Schema(d), "dove_outbox_dedup") {
