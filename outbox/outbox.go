@@ -158,18 +158,47 @@ func schema(d Dialect, table string) []string {
 	return append(stmts, "CREATE TABLE IF NOT EXISTS "+table+"_dedup (claim_key CHAR(64) PRIMARY KEY, owner VARCHAR(64) NOT NULL, done INTEGER NOT NULL, expires BIGINT NOT NULL)")
 }
 
+// bind turns each ? placeholder into $1, $2 and so on for PostgreSQL. A ?
+// in a string literal, a quoted identifier or a comment is left alone.
 func (o *Outbox) bind(query string) string {
-	if o.dialect != Postgres {
+	if o.dialect != Postgres || !strings.Contains(query, "?") {
 		return query
 	}
-	i := 0
-	return regexpPlaceholders.ReplaceAllStringFunc(query, func(string) string {
-		i++
-		return "$" + strconv.Itoa(i)
-	})
+	var b strings.Builder
+	b.Grow(len(query) + 8)
+	n := 0
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		end := ""
+		switch {
+		case c == '?':
+			n++
+			b.WriteString("$" + strconv.Itoa(n))
+			continue
+		case c == '\'' || c == '"':
+			end = string(c)
+		case c == '-' && strings.HasPrefix(query[i:], "--"):
+			end = "\n"
+		case c == '/' && strings.HasPrefix(query[i:], "/*"):
+			end = "*/"
+		}
+		if end == "" {
+			b.WriteByte(c)
+			continue
+		}
+		// Copy the quoted text or comment through its end. A doubled quote
+		// closes and reopens the quote, which copies it unchanged.
+		j := strings.Index(query[i+len(end):], end)
+		if j < 0 {
+			j = len(query) - i
+		} else {
+			j += len(end) * 2
+		}
+		b.WriteString(query[i : i+j])
+		i += j - 1
+	}
+	return b.String()
 }
-
-var regexpPlaceholders = regexp.MustCompile(`\?`)
 
 type publisher struct {
 	box *Outbox

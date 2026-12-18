@@ -70,6 +70,17 @@ func TestSchemaAndConfig(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
+	pg := &Outbox{dialect: Postgres}
+	for query, want := range map[string]string{
+		"a=? AND b='?''?' AND \"c?\"=?":         "a=$1 AND b='?''?' AND \"c?\"=$2",
+		"a=? -- b=?\nAND c=? /* d=? */ AND e=?": "a=$1 -- b=?\nAND c=$2 /* d=? */ AND e=$3",
+		"a=? AND b='?":                          "a=$1 AND b='?",
+		"a=? /* ?":                              "a=$1 /* ?",
+	} {
+		if got := pg.bind(query); got != want {
+			t.Errorf("%q: %q", query, got)
+		}
+	}
 	if _, err := o.db.Exec(Schema(SQLite)); err != nil {
 		t.Fatal("second migration", err)
 	}
