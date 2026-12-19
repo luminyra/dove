@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [nats 0.7.1, smtp 0.3.1] - 2026-12-19
+
+Released as `nats/v0.7.1`, `smtp/v0.3.1`.
+
+### Changed
+
+- nats and smtp require the latest luminyra releases, veto v0.3.2 among them.
+
 ## [outbox 0.5.0] - 2026-12-19
 
 Released as `outbox/v0.5.0`.
