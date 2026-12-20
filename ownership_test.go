@@ -29,7 +29,7 @@ func TestOwnershipEndsSingleHandlerBeforeHandoff(t *testing.T) {
 				calls++
 				revoke()
 				<-hctx.Done()
-				if !errors.Is(context.Cause(hctx), ownership.Revoked) || d.acks != 0 {
+				if !errors.Is(context.Cause(hctx), ownership.ErrRevoked) || d.acks != 0 {
 					t.Fatal("ownership released before handler exit")
 				}
 				return errors.New("aborted write")
@@ -82,7 +82,7 @@ type withdrawnAtAck struct {
 
 func (d *withdrawnAtAck) Ack(context.Context) error {
 	d.revoke()
-	return ownership.Revoked
+	return ownership.ErrRevoked
 }
 
 func TestOwnershipWithdrawnAtSettlement(t *testing.T) {
@@ -92,7 +92,7 @@ func TestOwnershipWithdrawnAtSettlement(t *testing.T) {
 	if err := c.process(t.Context(), d); err != nil || d.acks != 1 {
 		t.Fatalf("release count %d, err %v", d.acks, err)
 	}
-	if !errors.Is(releaseIfRevoked(t.Context(), &deliveryStub{}, ownership.Revoked), ownership.Revoked) {
+	if !errors.Is(releaseIfRevoked(t.Context(), &deliveryStub{}, ownership.ErrRevoked), ownership.ErrRevoked) {
 		t.Fatal("lost unsupported settlement error")
 	}
 }

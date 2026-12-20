@@ -457,7 +457,7 @@ func waitForRetry(ctx context.Context, delay time.Duration) error {
 // interrupted releases a revoked receipt only after its handler has returned.
 // Any other member of an interrupted batch must be retried by its owner.
 func (c *Consumer) interrupted(ctx context.Context, d Delivery) error {
-	if !errors.Is(context.Cause(ctx), ownership.Revoked) {
+	if !errors.Is(context.Cause(ctx), ownership.ErrRevoked) {
 		return nil
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.HandlerTimeout)
@@ -470,7 +470,7 @@ func (c *Consumer) interrupted(ctx context.Context, d Delivery) error {
 
 // The broker may withdraw a receipt just before its cancellation callback runs.
 func releaseIfRevoked(ctx context.Context, d Delivery, err error) error {
-	if errors.Is(err, ownership.Revoked) {
+	if errors.Is(err, ownership.ErrRevoked) {
 		if abandoned, releaseErr := ownership.Abandon(context.WithoutCancel(ctx), d); abandoned {
 			return releaseErr
 		}

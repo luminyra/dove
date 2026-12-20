@@ -284,3 +284,34 @@ func TestResponderLostContext(t *testing.T) {
 		t.Fatal("invoked handler without reply slot")
 	}
 }
+
+// A long error reaches the requester capped to one line, and an error reply
+// that is still too large is replaced, instead of leaving the requester to
+// wait out its context.
+func TestResponderLongErrors(t *testing.T) {
+	for _, tc := range []struct {
+		max      int
+		tooLarge bool
+	}{{max: 2048}, {max: 600, tooLarge: true}} {
+		synctest.Test(t, func(t *testing.T) {
+			x := dove.NewExchange(dove.ExchangeConfig{MaxPayload: tc.max})
+			defer x.Close()
+			calls, err := x.Answer("svc", "")
+			requireNoErr(t, err)
+			r := dove.NewResponder(calls, func(context.Context, dove.Message) (dove.Message, error) {
+				return dove.Message{}, errors.New(strings.Repeat("line\n", 1000))
+			}, dove.ResponderConfig{Logger: slog.New(slog.DiscardHandler)})
+			requireNoErr(t, r.Start(t.Context()))
+			defer r.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			_, err = x.Request(ctx, dove.Message{Topic: "svc"})
+			if !errors.Is(err, dove.ErrRemote) || errors.Is(err, dove.ErrTooLarge) != tc.tooLarge {
+				t.Fatalf("MaxPayload %d: Request = %v", tc.max, err)
+			}
+			if msg := err.Error(); len(msg) > 1024 || strings.Contains(msg, "\n") {
+				t.Fatalf("MaxPayload %d: error of %d bytes: %q", tc.max, len(msg), msg[:min(len(msg), 40)])
+			}
+		})
+	}
+}

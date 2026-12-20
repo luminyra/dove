@@ -6,8 +6,8 @@ import (
 	"errors"
 )
 
-// Revoked is the cancellation cause for a delivery whose assignment is ending.
-var Revoked = errors.New("dove: delivery ownership revoked")
+// ErrRevoked is the cancellation cause for a delivery whose assignment is ending.
+var ErrRevoked = errors.New("dove: delivery ownership revoked")
 
 // Claim describes the lifetime of a transport assignment.
 // Abandon releases local processing state without committing a broker offset.
@@ -80,13 +80,13 @@ func Context[T any](parent context.Context, ds ...T) (context.Context, context.C
 			stop = make(chan struct{})
 		}
 		if c.withdrawn() {
-			cancel(Revoked)
+			cancel(ErrRevoked)
 			break
 		}
 		go func() {
 			select {
 			case <-c.done:
-				cancel(Revoked)
+				cancel(ErrRevoked)
 			case <-stop:
 			}
 		}()

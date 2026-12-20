@@ -133,16 +133,16 @@ func ReplyError(reply Message) error {
 
 // errorReply returns the reply that carries err.
 func errorReply(err error) Message {
-	text := err.Error()
+	text := errorHeader(err.Error())
 	if text == "" {
 		text = "dove: request failed"
 	}
 	h := map[string]string{HeaderError: text}
 	if code, ok := errs.Code.Outer(err); ok && code != "" {
-		h[HeaderErrorCode] = code
+		h[HeaderErrorCode] = errorHeader(code)
 	}
 	if public, ok := errs.Public.Outer(err); ok && public != "" {
-		h[HeaderErrorPublic] = public
+		h[HeaderErrorPublic] = errorHeader(public)
 	}
 	return Message{Headers: h}
 }
@@ -339,7 +339,8 @@ func (r *Responder) answer(ctx context.Context, call Call) {
 	}
 	sctx := context.WithoutCancel(ctx)
 	sendErr := call.Reply(sctx, reply)
-	if sendErr != nil && errors.Is(sendErr, ErrTooLarge) && err == nil {
+	// An error reply can be too large as well, with long headers.
+	if sendErr != nil && errors.Is(sendErr, ErrTooLarge) {
 		log.ErrorContext(ctx, "reply too large", "err", sendErr)
 		tooLarge := errorReply(errs.Wrap(ErrTooLarge, "dove: reply too large"))
 		tooLarge.Topic = req.Topic
