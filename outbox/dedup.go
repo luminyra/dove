@@ -40,6 +40,18 @@ func hashedKey(key string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// claimAttempts bounds the times Claim tries to take a key whose row
+// vanishes between its statements, as cleanup deletes a claim the moment it
+// expires.
+const claimAttempts = 3
+
+// beforeDoneCheck runs before Claim reads whether a held claim is done; tests
+// delete the row there.
+var beforeDoneCheck = func(context.Context, *sql.Tx, string) {}
+
+// Claim takes key or reports whether it is done. A row that vanishes before
+// Claim reads it frees the key, and Claim tries again; a row that vanishes
+// every time is reported as dove.ErrInFlight, which redelivers the message.
 func (s *sqlStore) Claim(ctx context.Context, key string, duration time.Duration) (bool, error) {
 	o := s.box
 	table := o.table + "_dedup"
@@ -49,37 +61,45 @@ func (s *sqlStore) Claim(ctx context.Context, key string, duration time.Duration
 	}
 	defer tx.Rollback()
 	id, owner := hashedKey(key), lease.Owner(ctx)
-	now := time.Now()
-	expires := now.Add(duration).UnixNano()
 	insert := "INSERT INTO " + table + "(claim_key,owner,done,expires) VALUES (?,?,0,?) ON CONFLICT(claim_key) DO NOTHING"
 	if o.dialect == MySQL {
 		insert = "INSERT IGNORE INTO " + table + "(claim_key,owner,done,expires) VALUES (?,?,0,?)"
 	}
-	result, err := tx.ExecContext(ctx, o.bind(insert), id, owner, expires)
-	if err != nil {
-		return false, err
-	}
-	if n, err := result.RowsAffected(); err != nil {
-		return false, err
-	} else if n == 0 {
+	for range claimAttempts {
+		now := time.Now()
+		expires := now.Add(duration).UnixNano()
+		result, err := tx.ExecContext(ctx, o.bind(insert), id, owner, expires)
+		if err != nil {
+			return false, err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return false, err
+		} else if n != 0 {
+			return false, tx.Commit()
+		}
 		result, err = tx.ExecContext(ctx, o.bind("UPDATE "+table+" SET owner=?,done=0,expires=? WHERE claim_key=? AND expires<=?"), owner, expires, id, now.UnixNano())
 		if err != nil {
 			return false, err
 		}
 		if n, err := result.RowsAffected(); err != nil {
 			return false, err
-		} else if n == 0 {
-			var done int
-			if err := tx.QueryRowContext(ctx, o.bind("SELECT done FROM "+table+" WHERE claim_key=?"), id).Scan(&done); err != nil {
-				return false, err
-			}
-			if done == 0 {
-				return false, dove.ErrInFlight
-			}
-			return true, tx.Commit()
+		} else if n != 0 {
+			return false, tx.Commit()
 		}
+		beforeDoneCheck(ctx, tx, id)
+		var done int
+		err = tx.QueryRowContext(ctx, o.bind("SELECT done FROM "+table+" WHERE claim_key=?"), id).Scan(&done)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			continue
+		case err != nil:
+			return false, err
+		case done == 0:
+			return false, dove.ErrInFlight
+		}
+		return true, tx.Commit()
 	}
-	return false, tx.Commit()
+	return false, dove.ErrInFlight
 }
 
 type sqlWriter interface {

@@ -297,12 +297,11 @@ func (r *Relay) poll(ctx context.Context) error {
 	for rows.Next() {
 		var lane int
 		if err := rows.Scan(&lane); err != nil {
-			rows.Close()
-			return err
+			return errors.Join(err, rows.Close())
 		}
 		lanes = append(lanes, lane)
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
 	return r.forwardLanes(ctx, lanes)
@@ -447,7 +446,10 @@ func (r *Relay) claim(ctx context.Context, lane, limit int, owner string, now ti
 
 // publish forwards each key's rows in order, the keys in the order of their
 // first rows. A failure holds back the rest of its own key only. It stops at
-// ctx's deadline, leaving the remaining rows untouched.
+// ctx's deadline, leaving the remaining rows untouched. The row in flight at
+// the deadline counts as a failed attempt only when it was the first, which
+// had the whole of the time; any later row was cut short by the rows before
+// it, and failing it would make a dead letter of a slow but working broker.
 func (r *Relay) publish(ctx context.Context, batch []record) ([]outcome, []error) {
 	groups := slices.SortedFunc(maps.Values(coll.GroupBy(batch, func(x record) string { return x.group })),
 		func(a, b []record) int { return cmp.Compare(a[0].seq, b[0].seq) })
@@ -459,8 +461,9 @@ func (r *Relay) publish(ctx context.Context, batch []record) ([]outcome, []error
 				return results, failures
 			}
 			res := r.forward(ctx, row)
-			if res.err != nil && ctx.Err() != nil && context.Cause(ctx) != context.DeadlineExceeded {
-				// The relay is stopping: record nothing about this row.
+			if res.err != nil && ctx.Err() != nil && (!errors.Is(context.Cause(ctx), context.DeadlineExceeded) || len(results) > 0) {
+				// The relay is stopping, or the rows before this one used up
+				// the time: record nothing about it.
 				return results, failures
 			}
 			results = append(results, res)
@@ -614,16 +617,18 @@ func errorText(err error) string {
 const markLimit = 500
 
 func readRecords(rows *sql.Rows) ([]record, error) {
-	defer rows.Close()
 	var batch []record
 	for rows.Next() {
 		var row record
 		if err := rows.Scan(&row.seq, &row.group, &row.attempts, &row.data); err != nil {
-			return nil, err
+			return nil, errors.Join(err, rows.Close())
 		}
 		batch = append(batch, row)
 	}
-	return batch, rows.Err()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return batch, nil
 }
 
 func (r *Relay) cleanup(ctx context.Context) error {

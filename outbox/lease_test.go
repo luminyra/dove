@@ -479,3 +479,26 @@ func TestSettleErrors(t *testing.T) {
 		t.Fatal("negative attempts")
 	}
 }
+
+// A row that the publishing time runs out on after earlier rows of the
+// batch took it is not a failed attempt, so a slow broker makes no dead
+// letters; the next poll publishes it.
+func TestPublicationBudgetIsNotAFailure(t *testing.T) {
+	o := openOutbox(t)
+	stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k", ID: "1"}, dove.Message{Topic: "orders", Key: "k", ID: "2"})
+	r := o.Relay(relaySinkFunc(func(ctx context.Context, ms ...dove.Message) error {
+		if ms[0].ID == "1" {
+			return nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}), RelayConfig{Lease: 200 * time.Millisecond, MaxAttempts: 1, Retry: resil.Retry{Attempts: 1}})
+	if err := r.poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var sent, attempts, dead int
+	var retry int64
+	if err := o.db.QueryRow("SELECT COUNT(sent), SUM(attempts), COUNT(dead), MAX(retry_at) FROM dove_outbox").Scan(&sent, &attempts, &dead, &retry); err != nil || sent != 1 || attempts != 0 || dead != 0 || retry != 0 {
+		t.Fatalf("sent %d, attempts %d, dead %d, retry_at %d, %v", sent, attempts, dead, retry, err)
+	}
+}

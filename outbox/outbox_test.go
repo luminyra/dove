@@ -439,3 +439,28 @@ func TestDedupRequiresRowsAffected(t *testing.T) {
 		t.Errorf("unexpected error %v", err)
 	}
 }
+
+// A claim row that cleanup deletes between Claim's statements frees the
+// key: Claim takes it instead of failing the delivery.
+func TestClaimAfterTheRowVanishes(t *testing.T) {
+	o := openOutbox(t)
+	s := DedupStore(o)
+	ctx := t.Context()
+	if done, err := s.Claim(ctx, "g/1", time.Minute); done || err != nil {
+		t.Fatal(done, err)
+	}
+	vanish := func(ctx context.Context, tx *sql.Tx, id string) {
+		if _, err := tx.ExecContext(ctx, o.bind("DELETE FROM dove_outbox_dedup WHERE claim_key=?"), id); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { beforeDoneCheck = func(context.Context, *sql.Tx, string) {} })
+	// The row goes once: the second attempt claims the key.
+	beforeDoneCheck = func(ctx context.Context, tx *sql.Tx, id string) {
+		vanish(ctx, tx, id)
+		beforeDoneCheck = func(context.Context, *sql.Tx, string) {}
+	}
+	if done, err := s.Claim(ctx, "g/1", time.Minute); done || err != nil {
+		t.Fatalf("claim after the row vanished: %v %v", done, err)
+	}
+}
