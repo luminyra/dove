@@ -429,6 +429,10 @@ func writePart(b *bytes.Buffer, contentType, body string) {
 	qp.Close()
 }
 
+// domainOf returns the domain of address, or address when it has no '@'.
 func domainOf(address string) string {
-	return address[strings.LastIndexByte(address, '@')+1:]
+	if _, domain, ok := strings.CutLast(address, "@"); ok {
+		return domain
+	}
+	return address
 }
