@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-20
+
+Released as `v0.5.1`.
+
+### Changed
+
+- The root module requires the latest luminyra releases: codec v0.5.1, conc v0.5.0, resil v0.7.0 and rx v0.3.1. No code changes were needed.
+
 ## [nats 0.7.1, smtp 0.3.1] - 2026-12-19
 
 Released as `nats/v0.7.1`, `smtp/v0.3.1`.
