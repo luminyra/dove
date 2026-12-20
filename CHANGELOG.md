@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-20
+
+Released as `v0.5.2`.
+
+### Fixed
+
+- A `Responder` sends `dove-error`, `dove-error-code` and `dove-error-public` as single-line UTF-8 capped at 1 KiB, as on a dead letter, and replaces an error reply that is still larger than the transport carries with the `DOVE_TOO_LARGE` reply. Before, such an error reply was lost and the requester waited until its context ended.
+
+### Changed
+
+- Message IDs are stamped with the standard library's `uuid.NewV7`.
+
 ## [0.5.1] - 2026-12-20
 
 Released as `v0.5.1`.
