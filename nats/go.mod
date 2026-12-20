@@ -4,18 +4,18 @@ go 1.27.0
 
 require (
 	github.com/luminyra/coll v0.1.2
-	github.com/luminyra/dove v0.5.0
+	github.com/luminyra/dove v0.5.2
 	github.com/luminyra/errs v0.2.0
 	github.com/nats-io/nats.go v1.56.0
 )
 
 require (
 	github.com/klauspost/compress v1.21.0 // indirect
-	github.com/luminyra/codec v0.5.0 // indirect
-	github.com/luminyra/conc v0.4.0 // indirect
+	github.com/luminyra/codec v0.5.1 // indirect
+	github.com/luminyra/conc v0.5.0 // indirect
 	github.com/luminyra/fp v0.3.0 // indirect
-	github.com/luminyra/resil v0.6.1 // indirect
-	github.com/luminyra/rx v0.3.0 // indirect
+	github.com/luminyra/resil v0.7.0 // indirect
+	github.com/luminyra/rx v0.3.1 // indirect
 	github.com/nats-io/nkeys v0.5.1 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect
 	golang.org/x/crypto v0.61.0 // indirect

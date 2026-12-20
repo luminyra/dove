@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [nats 0.7.2, outbox 0.5.1, smtp 0.3.2] - 2026-12-20
+
+Released as `nats/v0.7.2`, `outbox/v0.5.1`, `smtp/v0.3.2`.
+
+### Fixed
+
+- nats: a lease renewal in flight when a `Source` closed failed with the closed context and revoked its receipt, which `Close` then neither returned nor released, so the message waited for `AckWait` and the partition lease for its TTL. Renewals now outlive the source's cancellation, within `Timeout`, and stop once it closes.
+- nats: a header key that NATS cannot carry (`nats.ErrBadHeaderMsg`) fails with `dove.Permanent` from every publisher, the broker, `Publisher`, `Direct`, and `Exchange` requests and replies, so the outbox dead-letters such a message instead of retrying it for ever ahead of its key.
+- nats: a receipt that cannot be read returns the receipts pulled before it to the stream even when the fetch's context has ended.
+- outbox: the row being published when a lane's publishing time, half the `Lease`, runs out counts as a failed attempt only when it was the first of the batch. Before, a row that the earlier rows had left no time could use up `MaxAttempts` and become a dead letter with a slow but working broker.
+- outbox: `DedupStore`'s `Claim` takes a key whose claim row cleanup deleted between its statements instead of failing the delivery with `sql.ErrNoRows`. The relay reports errors from closing its result sets.
+
+### Changed
+
+- nats: a missing metadata bucket is remembered for a second, so a burst of redeliveries looks it up once.
+- nats: publications no longer hold the broker's lock while they wait for the server, so a slow publication holds back neither `Close` nor other publications.
+- nats, outbox and smtp require dove v0.5.2 and the latest luminyra releases: codec v0.5.1, conc v0.5.0, resil v0.7.0 and rx v0.3.1.
+
 ## [0.5.2] - 2026-12-20
 
 Released as `v0.5.2`.

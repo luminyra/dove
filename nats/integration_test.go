@@ -112,6 +112,9 @@ func TestIntegrationNATSContract(t *testing.T) {
 	})
 }
 
+// clockSkew is how far ahead of the test's clock the server's may run.
+const clockSkew = 250 * time.Millisecond
+
 func integrationStream(t *testing.T, name string, subjects []string) nats.Config {
 	t.Helper()
 	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
@@ -457,8 +460,10 @@ func TestIntegrationNATSLegacyScheduleDelivered(t *testing.T) {
 			t.Fatal(err, seen)
 		}
 		for _, d := range ds {
-			if time.Now().Before(due) {
-				t.Fatal("delivered before it was due", d.Message())
+			// The server's clock may run a little ahead of the test's, as in a
+			// Docker Desktop VM.
+			if early := time.Until(due); early > clockSkew {
+				t.Fatal("delivered", early, "before it was due", d.Message())
 			}
 			seen[d.Message().ID] = true
 			if err := d.Ack(ctx); err != nil {
