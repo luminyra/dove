@@ -170,6 +170,15 @@ func (b *broker) Subscribe(topic, group string) (dove.Source, error) {
 	return s, nil
 }
 
+// isClosed reports whether Close was called. Publications check it without
+// holding the lock while they wait for the server, so that a slow
+// publication holds back neither Close nor other publications.
+func (b *broker) isClosed() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.closed
+}
+
 func (b *broker) Close() error {
 	b.mu.Lock()
 	b.closed = true
@@ -244,9 +253,7 @@ func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 }
 
 func (b *broker) Publish(ctx context.Context, msgs ...dove.Message) error {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.closed {
+	if b.isClosed() {
 		return io.ErrClosedPipe
 	}
 	raw, err := b.prepare(msgs)
@@ -262,11 +269,14 @@ func (b *broker) prepare(ms []dove.Message) ([]*natsgo.Msg, error) {
 	})
 }
 
+// publishError marks failures that a retry cannot fix with dove.Permanent:
+// a message larger than the server accepts and a header key the client
+// refuses to encode.
 func publishError(err error) error {
 	if errors.Is(err, natsgo.ErrMaxPayload) {
 		return tooLarge("message", err)
 	}
-	return err
+	return badHeader("message", err)
 }
 
 func publish(ctx context.Context, js jetstream.JetStream, raw []*natsgo.Msg) error {

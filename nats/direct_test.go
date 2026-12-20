@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luminyra/dove"
@@ -325,6 +326,10 @@ func TestDirectRefusals(t *testing.T) {
 	if err := d.Publish(ctx, dove.Message{Topic: "node-1"}); !errors.Is(err, natsgo.ErrMaxPayload) || !permanent(err) {
 		t.Fatalf("oversized Publish = %v", err)
 	}
+	conn.failures["publish"] = natsgo.ErrBadHeaderMsg
+	if err := d.Publish(ctx, dove.Message{Topic: "node-1"}); !errors.Is(err, natsgo.ErrBadHeaderMsg) || !permanent(err) {
+		t.Fatalf("Publish with a bad header key = %v", err)
+	}
 	conn.failures["publish"] = natsgo.ErrConnectionReconnecting
 	if err := d.Publish(ctx, dove.Message{Topic: "node-1"}); !errors.Is(err, natsgo.ErrConnectionReconnecting) || permanent(err) {
 		t.Fatalf("Publish while reconnecting = %v", err)
@@ -414,36 +419,39 @@ func TestDirectReceiveErrors(t *testing.T) {
 }
 
 func TestDirectInboxDrainsOnShutdown(t *testing.T) {
-	ctx := t.Context()
-	d, _ := directFor(t, DirectConfig{})
-	defer d.Close()
-	r, err := d.Listen("node-1", "push")
-	requireOK(t, err)
-	release := make(chan struct{})
-	handled := make(chan string, 4)
-	inbox := dove.NewInbox(r, func(_ context.Context, m dove.Message) error {
-		<-release
-		handled <- m.ID
-		return nil
-	}, dove.InboxConfig{})
-	requireOK(t, inbox.Start(ctx))
-	for _, id := range []string{"1", "2", "3"} {
-		requireOK(t, d.Publish(ctx, dove.Message{Topic: "node-1", ID: id}))
-	}
-	done := make(chan error, 1)
-	go func() { done <- inbox.Shutdown(ctx) }()
-	time.Sleep(20 * time.Millisecond)
-	close(release)
-	requireOK(t, <-done)
-	requireOK(t, inbox.Wait())
-	close(handled)
-	var got []string
-	for id := range handled {
-		got = append(got, id)
-	}
-	if strings.Join(got, ",") != "1,2,3" {
-		t.Fatalf("handled %v", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		d, _ := directFor(t, DirectConfig{})
+		defer d.Close()
+		r, err := d.Listen("node-1", "push")
+		requireOK(t, err)
+		release := make(chan struct{})
+		handled := make(chan string, 4)
+		inbox := dove.NewInbox(r, func(_ context.Context, m dove.Message) error {
+			<-release
+			handled <- m.ID
+			return nil
+		}, dove.InboxConfig{})
+		requireOK(t, inbox.Start(ctx))
+		for _, id := range []string{"1", "2", "3"} {
+			requireOK(t, d.Publish(ctx, dove.Message{Topic: "node-1", ID: id}))
+		}
+		done := make(chan error, 1)
+		go func() { done <- inbox.Shutdown(ctx) }()
+		// Shutdown blocks on the handler, holding the queued messages.
+		synctest.Wait()
+		close(release)
+		requireOK(t, <-done)
+		requireOK(t, inbox.Wait())
+		close(handled)
+		var got []string
+		for id := range handled {
+			got = append(got, id)
+		}
+		if strings.Join(got, ",") != "1,2,3" {
+			t.Fatalf("handled %v", got)
+		}
+	})
 }
 
 func TestDirectOnNativeConnection(t *testing.T) {

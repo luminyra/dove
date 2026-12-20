@@ -58,7 +58,8 @@ marks the error with `dove.Permanent`, as a source does for failures that no
 retry can clear. A source must report its closing with `io.ErrClosedPipe`;
 `dovetest.Run` checks it, and a consumer keeps retrying any other error until
 it is shut down. A publisher should likewise mark a message it can never send
-with `dove.Permanent`.
+with `dove.Permanent`; the NATS publishers mark a message larger than the
+server accepts and one with a header key that NATS cannot carry.
 
 ## Payloads, ordering and batches
 
@@ -174,7 +175,8 @@ the copy that a lost message costs no more than a client's catch-up.
 the connection holds the messages, without waiting for the server. A message
 without receivers is discarded without an error. It refuses a future
 `DeliverAt` with `ErrUnsupported`, and the NATS publisher marks a message
-larger than the server accepts with `dove.Permanent`. `Listen(inbox, group)`
+larger than the server accepts, or one with a header key that NATS cannot
+carry, with `dove.Permanent`. `Listen(inbox, group)`
 returns once the server has confirmed the subscription, within
 `DirectConfig.Timeout`, so a later publication reaches it. Receivers with an
 empty group each get every message, which suits a broadcast inbox; receivers
@@ -255,12 +257,13 @@ A `dove.ReplyHandler` takes the request and returns the reply or an error.
 The responder sends an error back in the reply's headers: `dove-error` holds
 its message, `dove-error-code` its outermost `errs.Code` and
 `dove-error-public` its outermost `errs.Public`, so a handler can wrap a
-lower error with the code it means. `Request` turns such a reply into an
+lower error with the code it means. Each header is single-line UTF-8 capped
+at 1 KiB, as on a dead letter. `Request` turns such a reply into an
 error that matches `dove.ErrRemote` and carries the same code and public
 message, for the gateway to map to its client: `errs.Code.From(err)` returns
 `NOT_FOUND` for a handler's `errs.New("no such chat",
-errs.Code.Attr("NOT_FOUND"))`. A reply larger than the transport carries is
-replaced with such an error whose code is `DOVE_TOO_LARGE`, which also
+errs.Code.Attr("NOT_FOUND"))`. A reply larger than the transport carries,
+an error reply included, is replaced with such an error whose code is `DOVE_TOO_LARGE`, which also
 matches `dove.ErrTooLarge`. A panic is recovered and sent back as an error
 without a code. The responder logs errors without a code and panics as
 failures and errors with a code at debug level, as answers. A successful
@@ -302,7 +305,7 @@ Without cask, call `box.Wake()` once `tx.Commit()` returns nil.
 
 `box.Claimer()` is a `tick.Claimer` kept in the outbox's deduplication table, for `RelayConfig.Claimer` or any scheduler whose replicas share the database. It also implements `tick.Holder`, so a `tick.Skip` job with a `Timeout` runs on one replica at a time.
 
-A message that fails with `dove.Permanent` or `ErrUnsupported`, or transiently for `MaxAttempts` polls, is a dead letter. With `DeadLetter` set, the relay publishes it under `DeadLetterTopic` with the headers `dove.Consumer` sets, including `dove-error-code`; without it, the row stays in the table with `dead` and `last_error` set, an error is logged, and cleanup keeps it. Either way the key's next message follows. `MaxAttempts` is zero by default, so a broker outage never makes dead letters. Requeue a kept dead letter with `UPDATE dove_outbox SET dead=NULL, attempts=0, retry_at=0 WHERE seq=?`.
+A message that fails with `dove.Permanent` or `ErrUnsupported`, or transiently for `MaxAttempts` polls, is a dead letter. With `DeadLetter` set, the relay publishes it under `DeadLetterTopic` with the headers `dove.Consumer` sets, including `dove-error-code`; without it, the row stays in the table with `dead` and `last_error` set, an error is logged, and cleanup keeps it. Either way the key's next message follows. `MaxAttempts` is zero by default, so a broker outage never makes dead letters. A relay publishes a lane's rows for at most half the `Lease`, 15 seconds by default; the row it is publishing when that time is up counts as a failed poll only when it was the first of the lane's batch, so the rows before it never use up the attempts of a slow but working broker. Keep the publisher's own timeout, such as `smtp.Config.Timeout`, under half the `Lease`. Requeue a kept dead letter with `UPDATE dove_outbox SET dead=NULL, attempts=0, retry_at=0 WHERE seq=?`.
 
 A crash between broker publication and SQL commit can resend the same ID. For SQL side effects, wrap the handler with `dove.Dedup(outbox.DedupStore(box), cfg)` and call `outbox.CompleteTx(ctx, tx, "")`, where the empty key selects the message being handled, before committing. The runnable [payment example](outbox/example_test.go) handles the same event twice.
 

@@ -66,7 +66,8 @@ func (x *Exchange) System() string { return "nats" }
 
 // Request sends req to the subject that its Topic names and waits within
 // ctx for the first reply. A request larger than the server accepts fails
-// with dove.ErrTooLarge, marked with dove.Permanent. It refuses a future
+// with dove.ErrTooLarge, marked with dove.Permanent, as does one with a
+// header key the client cannot encode. It refuses a future
 // DeliverAt with dove.ErrUnsupported.
 func (x *Exchange) Request(ctx context.Context, req dove.Message) (dove.Message, error) {
 	x.d.mu.Lock()
@@ -93,7 +94,7 @@ func (x *Exchange) Request(ctx context.Context, req dove.Message) (dove.Message,
 	case errors.Is(err, natsgo.ErrMaxPayload):
 		return dove.Message{}, tooLarge("request", err)
 	default:
-		return dove.Message{}, err
+		return dove.Message{}, badHeader("request", err)
 	}
 	reply := decode(raw.Header, raw.Data)
 	if reply.Topic == "" {
@@ -154,11 +155,21 @@ func (c *call) Reply(_ context.Context, reply dove.Message) error {
 	if errors.Is(err, natsgo.ErrMaxPayload) {
 		return tooLarge("reply", err)
 	}
-	return err
+	return badHeader("reply", err)
 }
 
 // tooLarge marks a message the server refused for its size, matching both
 // dove.ErrTooLarge and the client's error.
 func tooLarge(what string, err error) error {
 	return dove.Permanent(errs.Wrap(fmt.Errorf("%w: %w", dove.ErrTooLarge, err), "dove/nats: "+what))
+}
+
+// badHeader marks a header key the client refuses to encode with
+// dove.Permanent, as every retry of the message fails the same way. It
+// returns other errors unchanged.
+func badHeader(what string, err error) error {
+	if errors.Is(err, natsgo.ErrBadHeaderMsg) {
+		return dove.Permanent(errs.Wrap(err, "dove/nats: "+what+" header"))
+	}
+	return err
 }

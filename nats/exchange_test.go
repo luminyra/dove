@@ -110,6 +110,10 @@ func TestExchangeRefusals(t *testing.T) {
 	if _, err := x.Request(ctx, dove.Message{Topic: "svc"}); !errors.Is(err, natsgo.ErrConnectionReconnecting) || permanent(err) {
 		t.Fatalf("Request while reconnecting = %v", err)
 	}
+	conn.failures["request"] = natsgo.ErrBadHeaderMsg
+	if _, err := x.Request(ctx, dove.Message{Topic: "svc"}); !errors.Is(err, natsgo.ErrBadHeaderMsg) || !permanent(err) {
+		t.Fatalf("Request with a bad header key = %v", err)
+	}
 	conn.failures["request"] = natsgo.ErrMaxPayload
 	if _, err := x.Request(ctx, dove.Message{Topic: "svc"}); !errors.Is(err, dove.ErrTooLarge) || !errors.Is(err, natsgo.ErrMaxPayload) || !permanent(err) {
 		t.Fatalf("oversized Request = %v", err)

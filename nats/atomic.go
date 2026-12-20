@@ -25,9 +25,7 @@ func supportsBatchIDs(version string) bool {
 // PublishAtomic commits a batch to one configured stream using JetStream's
 // atomic publish protocol. A new request must receive the final commit ack.
 func (b *broker) PublishAtomic(ctx context.Context, ms ...dove.Message) error {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.closed {
+	if b.isClosed() {
 		return io.ErrClosedPipe
 	}
 	if b.atomicRequest == nil {

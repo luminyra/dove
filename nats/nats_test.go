@@ -38,6 +38,9 @@ type fakeJS struct {
 	durables  map[string]jetstream.ConsumerConfig
 	kvc       []jetstream.KeyValueConfig
 	refuseKV  func(jetstream.KeyValueConfig) bool // makes CreateOrUpdateKeyValue fail
+	kvLookups int
+	// publishGate, when set, holds PublishMsg until it is closed.
+	publishGate chan struct{}
 }
 
 func fixture() (*fakeJS, Config) {
@@ -51,6 +54,9 @@ func (j *fakeJS) StreamNameBySubject(context.Context, string) (string, error) {
 	return "ORDERS", j.failures["subject"]
 }
 func (j *fakeJS) PublishMsg(_ context.Context, m *natsgo.Msg, _ ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	if j.publishGate != nil {
+		<-j.publishGate
+	}
 	j.raw = append(j.raw, m)
 	return nil, j.failures["publish"]
 }
@@ -90,6 +96,7 @@ func (j *fakeJS) CreateOrUpdateKeyValue(_ context.Context, c jetstream.KeyValueC
 	return k, nil
 }
 func (j *fakeJS) KeyValue(_ context.Context, b string) (jetstream.KeyValue, error) {
+	j.kvLookups++
 	if err := j.failures["openKV"]; err != nil {
 		return nil, err
 	}
@@ -113,6 +120,9 @@ type fakeKV struct {
 	failures  map[string]error
 	revision  uint64
 	purgeOpts int
+	// updateGate, when set, holds Update until it is closed; Update then
+	// fails if its context ended meanwhile.
+	updateGate chan struct{}
 }
 
 func (k *fakeKV) Get(_ context.Context, key string) (jetstream.KeyValueEntry, error) {
@@ -152,6 +162,15 @@ func (k *fakeKV) Create(ctx context.Context, key string, v []byte, _ ...jetstrea
 	return k.write(key, v)
 }
 func (k *fakeKV) Update(ctx context.Context, key string, v []byte, rev uint64) (uint64, error) {
+	k.mu.Lock()
+	gate := k.updateGate
+	k.mu.Unlock()
+	if gate != nil {
+		<-gate
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if err := k.failures["update"]; err != nil {
@@ -1032,9 +1051,120 @@ func TestPermanentPublicationFailures(t *testing.T) {
 			t.Errorf("invalid topic: %v", err)
 		}
 	}
+	js.failures["publish"] = natsgo.ErrBadHeaderMsg
+	if err := p.Publish(t.Context(), dove.Message{Topic: "orders"}); !permanent(err) || !errors.Is(err, natsgo.ErrBadHeaderMsg) {
+		t.Errorf("header: %v", err)
+	}
 	js.failures["publish"] = natsgo.ErrMaxPayload
 	err := p.Publish(t.Context(), dove.Message{Topic: "orders"})
 	if !permanent(err) || !errors.Is(err, dove.ErrTooLarge) || !errors.Is(err, natsgo.ErrMaxPayload) {
 		t.Errorf("size: %v", err)
 	}
+}
+
+// A renewal in flight when the source closes must not revoke its receipt,
+// which Close would then neither return nor release.
+func TestCloseDuringRenewReturnsReceipt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		cfg.Partitions = 1
+		cfg.AckWait = 3 * time.Second
+		b := brokerFor(t, cfg)
+		active, err := b.Subscribe("orders.kind", "g")
+		requireOK(t, err)
+		s := active.(*Source)
+		msg := makeMsg()
+		js.consumers[0].batch = []*batch{incoming(msg)}
+		_ = fetch(t, s, 1)
+		gate := make(chan struct{})
+		for _, kv := range js.buckets {
+			kv.mu.Lock()
+			kv.updateGate = gate
+			kv.mu.Unlock()
+		}
+		time.Sleep(time.Second)
+		synctest.Wait() // the heartbeat waits in Update
+		closed := make(chan error, 1)
+		go func() { closed <- b.Close() }()
+		synctest.Wait()
+		close(gate)
+		requireOK(t, <-closed)
+		if msg.nak != 1 {
+			t.Fatalf("receipt renewed during Close was not returned: nak=%d", msg.nak)
+		}
+	})
+}
+
+type cancelingMsg struct {
+	*fakeMsg
+	cancel context.CancelFunc
+}
+
+func (m cancelingMsg) Metadata() (*jetstream.MsgMetadata, error) {
+	m.cancel()
+	return nil, fail
+}
+
+// A failed receipt returns the ones pulled before it even when the failure
+// ended the fetch's context.
+func TestFailedReceiptReturnsEarlierOnes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		s := sourceFor(t, cfg)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := makeMsg()
+		js.consumers[0].batch = []*batch{incoming(first, cancelingMsg{makeMsg(), cancel})}
+		if _, err := s.Fetch(ctx, 2); err == nil {
+			t.Fatal("fetch succeeded")
+		}
+		if first.nak != 1 {
+			t.Fatalf("earlier receipt not returned: nak=%d", first.nak)
+		}
+	})
+}
+
+// A missing metadata bucket is remembered briefly, so a burst of
+// redeliveries looks it up once.
+func TestMissingMetaBucketIsCached(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		s := sourceFor(t, cfg)
+		redelivered := func() *fakeMsg {
+			m := makeMsg()
+			m.meta.NumDelivered = 2
+			return m
+		}
+		before := js.kvLookups
+		js.consumers[0].batch = []*batch{incoming(redelivered(), redelivered())}
+		for _, d := range fetch(t, s, 2) {
+			requireOK(t, d.Ack(t.Context()))
+		}
+		if got := js.kvLookups - before; got != 1 {
+			t.Fatalf("lookups in a burst = %d", got)
+		}
+		time.Sleep(2 * metaRecheck)
+		js.consumers[0].batch = []*batch{incoming(redelivered())}
+		requireOK(t, fetch(t, s, 1)[0].Ack(t.Context()))
+		if got := js.kvLookups - before; got != 2 {
+			t.Fatalf("lookups after the recheck interval = %d", got)
+		}
+	})
+}
+
+// A publication waiting for the server holds back neither Close nor other
+// publications.
+func TestCloseDoesNotWaitForPublications(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		js.publishGate = make(chan struct{})
+		b := brokerFor(t, cfg)
+		published := make(chan error, 1)
+		go func() { published <- b.Publish(t.Context(), dove.Message{Topic: "orders"}) }()
+		synctest.Wait()
+		requireOK(t, b.Close())
+		requireError(t, b.Publish(t.Context(), dove.Message{Topic: "orders"}), io.ErrClosedPipe)
+		close(js.publishGate)
+		requireOK(t, <-published)
+	})
 }

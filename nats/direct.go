@@ -116,8 +116,8 @@ func (d *Direct) subject(inbox string) (string, error) {
 // Publish hands each message to the connection, which sends it to the
 // subject of its inbox, and returns without waiting for the server. It checks
 // the whole batch first and refuses a future DeliverAt with dove.ErrUnsupported.
-// A message larger than the server accepts fails with dove.Permanent; the
-// messages before it are sent.
+// A message larger than the server accepts, or with a header key the client
+// cannot encode, fails with dove.Permanent; the messages before it are sent.
 func (d *Direct) Publish(ctx context.Context, msgs ...dove.Message) error {
 	d.mu.Lock()
 	closed := d.closed
@@ -148,7 +148,7 @@ func (d *Direct) Publish(ctx context.Context, msgs ...dove.Message) error {
 			if errors.Is(err, natsgo.ErrMaxPayload) {
 				return dove.Permanent(err)
 			}
-			return err
+			return badHeader("message", err)
 		}
 	}
 	return nil

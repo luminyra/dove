@@ -29,6 +29,11 @@ const maxIdleWait = time.Second
 // maxRetryWait caps the wait between pulls that failed transiently.
 const maxRetryWait = 5 * time.Second
 
+// metaRecheck is how long a missing metadata bucket is taken as missing. A
+// rejection by another replica creates it, so the absence is not kept for
+// ever, but redeliveries in a burst cost one lookup.
+const metaRecheck = time.Second
+
 // Source pulls messages from durable JetStream consumers. Close releases its
 // local receipts and partition claims while retaining server-side offsets.
 type Source struct {
@@ -36,13 +41,16 @@ type Source struct {
 	consumers    []jetstream.Consumer
 	meta, leases jetstream.KeyValue
 	metaMu       sync.Mutex
-	replicas     int
-	owner        string
-	ctx          context.Context
-	stop         context.CancelCauseFunc
-	done         chan struct{}
-	pull         chan struct{}
-	next         int
+	// metaAbsent is when the metadata bucket was last found missing; a
+	// redelivery within metaRecheck of it skips the lookup.
+	metaAbsent time.Time
+	replicas   int
+	owner      string
+	ctx        context.Context
+	stop       context.CancelCauseFunc
+	done       chan struct{}
+	pull       chan struct{}
+	next       int
 	// mu guards active only; no network request runs while it is held.
 	mu      sync.Mutex
 	active  map[*delivery]struct{}
@@ -424,7 +432,7 @@ func (s *Source) receive(ctx context.Context, batch jetstream.MessageBatch, leas
 			if err != nil {
 				_ = msg.Nak()
 				for _, item := range result {
-					_ = item.Nack(ctx, 0)
+					_ = item.Nack(context.WithoutCancel(ctx), 0)
 				}
 				return nil, err
 			}
@@ -518,8 +526,12 @@ func (s *Source) metadata(ctx context.Context, create bool) (jetstream.KeyValue,
 	if create {
 		kv, err = s.provisionMeta(ctx, bucket)
 	} else {
+		if !s.metaAbsent.IsZero() && time.Since(s.metaAbsent) < metaRecheck {
+			return nil, nil
+		}
 		kv, err = s.cfg.JS.KeyValue(ctx, bucket)
 		if errors.Is(err, jetstream.ErrBucketNotFound) {
+			s.metaAbsent = time.Now()
 			return nil, nil
 		}
 	}
@@ -740,11 +752,17 @@ func (s *Source) renew() {
 	active := slices.Collect(maps.Keys(s.active))
 	s.mu.Unlock()
 	for _, d := range active {
+		// Close returns the remaining receipts.
+		if s.ctx.Err() != nil {
+			return
+		}
 		if !d.mu.TryLock() {
 			continue
 		}
 		if s.isActive(d) {
-			ctx, cancel := context.WithTimeout(s.ctx, s.cfg.Timeout)
+			// Closing the source must not fail a renewal in flight, which
+			// would revoke the receipt before Close could return it.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), s.cfg.Timeout)
 			if err := d.renewLease(ctx); err != nil {
 				d.revokeLease(err)
 			} else {
