@@ -169,33 +169,8 @@ func TestIntegrationNATSRemadeConsumerResumes(t *testing.T) {
 // its streams, stops nothing. The script starts a server of its own for this
 // test, which stops and starts it.
 func TestIntegrationNATSServerRestart(t *testing.T) {
-	container := os.Getenv("NATS_RESTART_CONTAINER")
-	if container == "" {
-		t.Skip("NATS_RESTART_CONTAINER is not set")
-	}
-	docker := func(args ...string) string {
-		t.Helper()
-		out, err := exec.Command("docker", args...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("docker %v: %v: %s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	conn, err := natsgo.Connect("nats://restarted:4222", natsgo.SetCustomDialer(containerDialer(container)), natsgo.MaxReconnects(-1), natsgo.ReconnectWait(100*time.Millisecond),
-		natsgo.RetryOnFailedConnect(true))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(conn.Close)
-	connected := func() {
-		t.Helper()
-		for deadline := time.Now().Add(30 * time.Second); !conn.IsConnected(); time.Sleep(50 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatal("not connected", conn.LastError())
-			}
-		}
-	}
-	connected()
+	server := restartableServer(t)
+	conn := server.connect()
 	js, err := jetstream.New(conn)
 	if err != nil {
 		t.Fatal(err)
@@ -211,14 +186,14 @@ func TestIntegrationNATSServerRestart(t *testing.T) {
 	publishTo(t, parted, "restart.parted", "before")
 	handled(t, handling1, "before")
 	handled(t, handling2, "before")
-	docker("stop", container)
+	server.docker("stop")
 	for range 8 {
 		release1 <- struct{}{}
 		release2 <- struct{}{}
 	}
 	time.Sleep(15 * time.Second)
-	docker("start", container)
-	connected()
+	server.docker("start")
+	server.await(conn)
 	publishTo(t, single, "restart.single", "after")
 	publishTo(t, parted, "restart.parted", "after")
 	handled(t, handling1, "after")
@@ -226,6 +201,54 @@ func TestIntegrationNATSServerRestart(t *testing.T) {
 	for _, c := range []*dove.Consumer{c1, c2} {
 		if err := c.Close(); err != nil {
 			t.Error(err)
+		}
+	}
+}
+
+// restartable is the server that the script starts for tests that stop it.
+type restartable struct {
+	t         *testing.T
+	container string
+}
+
+func restartableServer(t *testing.T) restartable {
+	t.Helper()
+	container := os.Getenv("NATS_RESTART_CONTAINER")
+	if container == "" {
+		t.Skip("NATS_RESTART_CONTAINER is not set")
+	}
+	return restartable{t, container}
+}
+
+// docker runs a docker command, stop or start, on the container.
+func (r restartable) docker(command string) {
+	r.t.Helper()
+	if out, err := exec.Command("docker", command, r.container).CombinedOutput(); err != nil {
+		r.t.Fatalf("docker %s: %v: %s", command, err, out)
+	}
+}
+
+func (r restartable) dial() (*natsgo.Conn, error) {
+	return natsgo.Connect("nats://restarted:4222", natsgo.SetCustomDialer(containerDialer(r.container)), natsgo.MaxReconnects(-1),
+		natsgo.ReconnectWait(100*time.Millisecond), natsgo.RetryOnFailedConnect(true))
+}
+
+func (r restartable) connect() *natsgo.Conn {
+	r.t.Helper()
+	conn, err := r.dial()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(conn.Close)
+	r.await(conn)
+	return conn
+}
+
+func (r restartable) await(conn *natsgo.Conn) {
+	r.t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); !conn.IsConnected(); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			r.t.Fatal("not connected", conn.LastError())
 		}
 	}
 }

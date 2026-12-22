@@ -138,6 +138,22 @@ service can put it in its conf configuration:
 conn, err := nats.Connect(cfg.NATS, nats.ConnectOptions{Name: "orders", Logger: logger})
 ```
 
+A service that owns the stream of its events publishes with
+`nats.NewStreamPublisher`, which creates the stream before the first
+publication when there is none of its name and leaves an existing one as its
+owner configured it. A publication that finds no stream, as after it was
+deleted, fails, and the next one creates it again, so give the publisher to
+an outbox relay or retry. Timeouts and lost connections cost no lookup of the
+stream, so an outage does not end in a burst of them. `nats.EnsureStream` does
+the check alone, such as before `nats.NewBroker`.
+
+```go
+publisher := nats.NewStreamPublisher(js, jetstream.StreamConfig{
+    Name: "ORDERS", Subjects: []string{"orders.>"}, MaxAge: 7 * 24 * time.Hour,
+})
+app.Add(srv.Serve("relay", box.Relay(publisher, outbox.RelayConfig{})))
+```
+
 ## Push to a node
 
 Some hops need speed more than durability, such as pushing a chat message to

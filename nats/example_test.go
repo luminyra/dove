@@ -41,6 +41,27 @@ func ExampleNewBroker() {
 	}
 }
 
+func ExampleNewStreamPublisher() {
+	conn, err := nats.Connect(nats.Connection{URL: natsgo.DefaultURL}, nats.ConnectOptions{Name: "orders", Retry: true})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+	js, err := jetstream.New(conn)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// The first publication creates the stream, and so does the one that
+	// follows a failure because it was deleted. Give the publisher to an
+	// outbox relay, which publishes again.
+	publisher := nats.NewStreamPublisher(js, jetstream.StreamConfig{
+		Name: "ORDERS", Subjects: []string{"orders.>"}, MaxAge: 7 * 24 * time.Hour,
+	})
+	if err := publisher.Publish(context.Background(), dove.Message{Topic: "orders.paid", Key: "42"}); err != nil {
+		log.Print(err)
+	}
+}
+
 func ExampleNewDirect() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luminyra/coll"
@@ -197,6 +198,10 @@ func (b *broker) Close() error {
 type Publisher struct {
 	js         jetstream.JetStream
 	partitions int
+	// stream is the stream to make sure of before publishing, or nil, and
+	// ensured whether it was found or created since it was last missing.
+	stream  *jetstream.StreamConfig
+	ensured atomic.Bool
 }
 
 // NewPublisher creates a publisher without binding it to one stream. It
@@ -210,6 +215,31 @@ func NewPublisher(js jetstream.JetStream) *Publisher { return &Publisher{js: js}
 // plain Publisher sends to such a topic reach no partitioned source.
 func NewPartitionedPublisher(js jetstream.JetStream, partitions int) *Publisher {
 	return &Publisher{js: js, partitions: partitions}
+}
+
+// NewStreamPublisher creates a publisher for a service that owns its stream:
+// it makes sure of stream, as EnsureStream does, before its first publication,
+// so the service can start before NATS. A publication that finds no stream, as
+// after it was deleted, fails, and the next one makes sure again, so publish
+// through an outbox or retry. Other failures, such as a timeout or a lost
+// connection, cost no lookup of the stream.
+func NewStreamPublisher(js jetstream.JetStream, stream jetstream.StreamConfig) *Publisher {
+	return &Publisher{js: js, stream: &stream}
+}
+
+// EnsureStream creates the stream that cfg describes when there is none of
+// its name. It leaves an existing stream as its owner configured it, also
+// when that differs from cfg.
+func EnsureStream(ctx context.Context, js jetstream.JetStream, cfg jetstream.StreamConfig) error {
+	_, err := js.Stream(ctx, cfg.Name)
+	if !errors.Is(err, jetstream.ErrStreamNotFound) {
+		return err
+	}
+	_, err = js.CreateStream(ctx, cfg)
+	if errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
+		return nil // Another replica was first.
+	}
+	return err
 }
 
 // System returns "nats", the OpenTelemetry messaging.system of NATS.
@@ -226,6 +256,26 @@ func (p *Publisher) Publish(ctx context.Context, msgs ...dove.Message) error {
 	if p.partitions < 0 {
 		return errors.New("dove/nats: negative partition count")
 	}
+	if p.stream == nil {
+		return p.publish(ctx, msgs)
+	}
+	// Publications that find the stream unchecked at once each check it,
+	// which is harmless.
+	if !p.ensured.Load() {
+		if err := EnsureStream(ctx, p.js, *p.stream); err != nil {
+			return err
+		}
+		p.ensured.Store(true)
+	}
+	err := p.publish(ctx, msgs)
+	// The last is of a message due later, whose stream is looked up.
+	if errors.Is(err, jetstream.ErrNoStreamResponse) || errors.Is(err, natsgo.ErrNoResponders) || errors.Is(err, jetstream.ErrStreamNotFound) {
+		p.ensured.Store(false)
+	}
+	return err
+}
+
+func (p *Publisher) publish(ctx context.Context, msgs []dove.Message) error {
 	raw := make([]*natsgo.Msg, 0, len(msgs))
 	for _, m := range msgs {
 		var info *jetstream.StreamConfig
