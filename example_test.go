@@ -2,6 +2,8 @@ package dove_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/luminyra/dove"
@@ -28,6 +30,26 @@ func ExampleMemory() {
 		panic(err)
 	}
 	// Output: order-7 USD 19 1
+}
+
+func ExampleEventHandler() {
+	// handle is what a webhook receiver of the same events calls.
+	malformed := errors.New("malformed event body")
+	handle := func(_ context.Context, id string, body []byte) error {
+		var event struct{ Type string }
+		if err := json.Unmarshal(body, &event); err != nil {
+			return fmt.Errorf("%w: %w", malformed, err)
+		}
+		fmt.Println(id, event.Type)
+		return nil
+	}
+	// A consumer drops a body that no retry can read.
+	handler := dove.EventHandler(handle, malformed)
+	_ = handler(context.Background(), dove.Message{ID: "evt_1", Payload: []byte(`{"type":"order.paid"}`)})
+	fmt.Println(handler(context.Background(), dove.Message{ID: "evt_2", Payload: []byte("[]")}) != nil)
+	// Output:
+	// evt_1 order.paid
+	// true
 }
 
 func ExampleFromContext() {

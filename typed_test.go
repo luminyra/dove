@@ -80,6 +80,24 @@ func TestTypedMalformedPayload(t *testing.T) {
 	}
 }
 
+func TestEventHandler(t *testing.T) {
+	malformed, failure := errors.New("malformed"), errors.New("try again")
+	for _, tc := range []struct {
+		err       error
+		permanent bool
+	}{{nil, false}, {failure, false}, {fmt.Errorf("shop: %w", malformed), true}} {
+		h := EventHandler(func(_ context.Context, id string, body []byte) error {
+			if id != "evt_1" || string(body) != "{}" {
+				t.Errorf("%s %s", id, body)
+			}
+			return tc.err
+		}, malformed)
+		if err := h(t.Context(), Message{ID: "evt_1", Payload: []byte("{}")}); !errors.Is(err, tc.err) || resil.IsStop(err) != tc.permanent {
+			t.Errorf("%v: %v", tc.err, err)
+		}
+	}
+}
+
 func TestHandlerMetadata(t *testing.T) {
 	if got := LogAttrs(t.Context()); got != nil {
 		t.Fatal(got)

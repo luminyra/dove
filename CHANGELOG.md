@@ -4,6 +4,8 @@
 
 ### Added
 
+- envelope: a new module without dependencies, `github.com/luminyra/dove/envelope`, for the event packages of services: the event type and its patterns, the subjects, the JSON body, and decoding whose failures match `ErrMalformed`.
+- `EventHandler` turns a function that handles an event's ID and body, such as a webhook receiver's, into a `Handler` that marks malformed bodies with `Permanent`.
 - nats: `NewStreamPublisher` returns a `Publisher` that creates its stream before the first publication when there is none, and again after a publication that found no stream, as when it was deleted. Timeouts and lost connections do not look the stream up. `EnsureStream` creates a stream that does not exist and leaves an existing one alone.
 - nats: `NewSubscriber` returns a `Source` that subscribes once its stream exists and again when its durable or stream was deleted, so its consumer neither needs the stream at the start nor stops with it. `SubscriberOptions.Connect` gives it a connection of its own, opened again after it was closed for good. `NewSubscription` is unchanged: its consumer still stops with `jetstream.ErrConsumerDeleted`.
 

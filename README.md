@@ -77,6 +77,40 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
 
 `dove.PublisherSystem(p)` names the messaging system of a publisher that implements `dove.SystemPublisher`, such as `"memory"` or `"nats"`, for telemetry. `dove.Supports` checks optional features before deployment. Memory schedules by DeliverAt, suppresses repeated IDs within a topic, supports atomic batches and pins an active key to a single replica. Its broker and source expose the parent broker through As with a pointer to a *Memory; its delivery exposes a snapshot through a *Message.
 
+## Share an event format
+
+A service that tells others of its events declares their types and data in a
+package that any service can import. The `envelope` module,
+`github.com/luminyra/dove/envelope`, holds what such packages share and
+requires nothing but the standard library, neither dove nor NATS:
+
+- `envelope.Type`, with `Matches` and `MatchesAny` for patterns such as `order.*`;
+- `envelope.Subject(prefix, app, type)` and the filter `envelope.Subjects(prefix, app)`;
+- `envelope.Message[D]`, the JSON body `{"type":…,"timestamp":…,"data":…}`, whose ID travels outside it;
+- `TypeOf`, `Decode` and `Deliver` to read a body, and `Unmarshal` for a service whose body has other fields.
+
+A body that does not decode, or whose data does not fit its type, fails with
+`envelope.ErrMalformed`. A service's SDK gives each event to a function of its
+type, and a webhook receiver and a consumer share it: `dove.EventHandler`
+turns it into a handler that marks malformed bodies with `dove.Permanent` and
+retries the function's own errors.
+
+```go
+func (e Events) Handle(ctx context.Context, id string, body []byte) error {
+    t, err := envelope.TypeOf(body)
+    if err != nil {
+        return err
+    }
+    switch t {
+    case OrderPaid:
+        return envelope.Deliver(ctx, id, body, e.OrderPaid)
+    }
+    return nil // a type added later
+}
+
+consumer := dove.NewConsumer(source, dove.EventHandler(events.Handle, envelope.ErrMalformed), cfg)
+```
+
 ## Choose a source
 
 - **Memory** keeps topic history in process and supports consumer groups and
@@ -123,7 +157,7 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   requires `coll` v0.1.1 for batch preparation.
 
 Run `go run ./examples/orders` for an in-process example. Run `make check` for
-the root, NATS and outbox modules. The `integration-nats` and
+every module. The `integration-nats` and
 `integration-outbox` targets start disposable Docker servers and exercise
 their actual delivery and transaction semantics.
 

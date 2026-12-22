@@ -66,3 +66,18 @@ func Typed[T any](r *codec.Registry, h func(context.Context, T, Message) error) 
 		return h(ctx, value, msg)
 	}
 }
+
+// EventHandler returns a Handler that passes the ID and payload of each
+// message to handle, a function that a webhook receiver of the same events
+// can share. An error matching malformed, the sentinel of a body that does
+// not decode, such as that of the dove/envelope module, is marked Permanent;
+// others are retried.
+func EventHandler(handle func(ctx context.Context, id string, body []byte) error, malformed error) Handler {
+	return func(ctx context.Context, msg Message) error {
+		err := handle(ctx, msg.ID, msg.Payload)
+		if errors.Is(err, malformed) {
+			return Permanent(err)
+		}
+		return err
+	}
+}
