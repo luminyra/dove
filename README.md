@@ -93,7 +93,13 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   set `Config.Durable` to the group name to resume that durable where it
   stopped, or the new durable starts from the beginning of the stream. Fetch
   waits out leader elections and server restarts. A deleted consumer or stream,
-  a permission violation or a closed connection stops the consumer. A failed
+  a permission violation or a closed connection stops the consumer. When pulls
+  go unanswered, the source asks the server whether its durable still exists
+  and stops with `jetstream.ErrConsumerDeleted` once it is told twice that it
+  does not; a timeout, a lost connection or a missing leader never counts as a
+  deletion. `NewSubscription` makes the durable again, starting where
+  `DeliverPolicy` says. A durable already made anew under the same name is used
+  on. A failed
   claim renewal cancels only that partition's handler, leaving its message to
   be redelivered once the claim expires. A failed settlement stops the heartbeat. An unconfirmed message can be redelivered after AckWait and any remaining partition lease expire. Settlements and claim renewals of
   different receipts run in parallel. Idle partitions are polled less often,
@@ -123,7 +129,8 @@ their actual delivery and transaction semantics.
 
 
 Open the NATS connection with `nats.Connect`. It reconnects for as long as
-the connection is open and logs disconnections, reconnections and
+the connection is open, also while the server refuses its credentials, as
+during a rotation, and logs disconnections, reconnections and
 asynchronous errors. `nats.Connection` carries `toml` and `env` tags, so a
 service can put it in its conf configuration:
 

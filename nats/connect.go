@@ -34,7 +34,8 @@ type ConnectOptions struct {
 }
 
 // Connect opens a NATS connection the way a long-running service needs it:
-// it reconnects for as long as the connection is open and logs
+// it reconnects for as long as the connection is open, also while the server
+// refuses its credentials, as during a rotation, and logs
 // disconnections at Warn, reconnections at Info and asynchronous errors,
 // such as a slow consumer, at Warn with their subject. The caller closes the
 // connection.
@@ -48,6 +49,9 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	}
 	opts := []natsgo.Option{
 		natsgo.MaxReconnects(-1),
+		// By default the client closes the connection for good when a server
+		// refuses its credentials twice.
+		natsgo.IgnoreAuthErrorAbort(),
 		natsgo.DisconnectErrHandler(func(_ *natsgo.Conn, err error) {
 			if err != nil { // nil when the program closes the connection
 				logger.Warn("disconnected from NATS", slog.Any("error", err))

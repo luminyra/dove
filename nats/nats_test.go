@@ -247,6 +247,23 @@ type fakeConsumer struct {
 	batch, wait []*batch
 	err         error
 	errs        []error // returned once each by FetchNoWait before err
+	silent      bool    // FetchNoWait gets no answer
+	lookups     int
+	lookupErrs  []error // returned once each by Info; the last one stays
+}
+
+func (f *fakeConsumer) Info(context.Context) (*jetstream.ConsumerInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups++
+	if len(f.lookupErrs) == 0 {
+		return &f.info, nil
+	}
+	err := f.lookupErrs[0]
+	if len(f.lookupErrs) > 1 {
+		f.lookupErrs = f.lookupErrs[1:]
+	}
+	return &f.info, err
 }
 
 func (f *fakeConsumer) CachedInfo() *jetstream.ConsumerInfo { return &f.info }
@@ -257,6 +274,11 @@ func (f *fakeConsumer) FetchNoWait(int) (jetstream.MessageBatch, error) {
 		err := f.errs[0]
 		f.errs = f.errs[1:]
 		return nil, err
+	}
+	if f.silent {
+		b := &batch{msgs: make(chan jetstream.Msg)}
+		time.AfterFunc(time.Second, func() { close(b.msgs) })
+		return b, nil
 	}
 	if len(f.batch) == 0 {
 		return incoming(), f.err
@@ -704,6 +726,125 @@ func TestTransientPullErrorsAreWaitedOut(t *testing.T) {
 		c := dove.NewConsumer(s, func(context.Context, dove.Message) error { return nil }, dove.ConsumerConfig{})
 		requireOK(t, c.Start(t.Context()))
 		requireError(t, c.Wait(), jetstream.ErrConsumerDeleted)
+	})
+}
+
+// A deleted consumer or stream stops the source also when the pull itself
+// only went unanswered.
+func TestDeletedConsumerIsNoticed(t *testing.T) {
+	streamGone := &jetstream.APIError{Code: 404, ErrorCode: jetstream.JSErrCodeStreamNotFound, Description: "stream not found"}
+	for name, tc := range map[string]struct {
+		partitions int
+		arrange    func(*fakeConsumer)
+		gone       error
+	}{
+		"unanswered":             {0, func(c *fakeConsumer) { c.silent = true }, jetstream.ErrConsumerNotFound},
+		"no responders":          {0, func(c *fakeConsumer) { c.err = natsgo.ErrNoResponders }, streamGone},
+		"no heartbeat":           {0, func(c *fakeConsumer) { c.wait = []*batch{{msgs: incoming().msgs, err: jetstream.ErrNoHeartbeat}} }, streamGone},
+		"unanswered partition":   {3, func(c *fakeConsumer) { c.silent = true }, streamGone},
+		"no responder partition": {3, func(c *fakeConsumer) { c.err = natsgo.ErrNoResponders }, jetstream.ErrConsumerNotFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				js, cfg := fixture()
+				cfg.Partitions = tc.partitions
+				s := sourceFor(t, cfg)
+				last := js.consumers[len(js.consumers)-1]
+				tc.arrange(last)
+				last.lookupErrs = []error{tc.gone}
+				c := dove.NewConsumer(s, func(context.Context, dove.Message) error { return nil }, dove.ConsumerConfig{})
+				start := time.Now()
+				requireOK(t, c.Start(t.Context()))
+				stopped := make(chan error, 1)
+				go func() { stopped <- c.Wait() }()
+				var err error
+				select {
+				case err = <-stopped:
+				case <-time.After(time.Minute):
+					_ = c.Close()
+					t.Fatal("still running without its consumer")
+				}
+				requireError(t, err, jetstream.ErrConsumerDeleted)
+				requireError(t, err, tc.gone)
+				if elapsed := time.Since(start); elapsed > 3*time.Second {
+					t.Fatal(elapsed)
+				}
+			})
+		})
+	}
+}
+
+// An outage never stops the source, whatever the lookup returns, and does
+// not turn into a lookup per pull.
+func TestInconclusiveLookupKeepsPulling(t *testing.T) {
+	for name, lookup := range map[string][]error{
+		"exists":           nil,
+		"timeout":          {context.DeadlineExceeded},
+		"no responders":    {natsgo.ErrNoResponders},
+		"no leader":        {&jetstream.APIError{Code: 503, ErrorCode: 10008, Description: "JetStream cluster not available"}},
+		"reconnecting":     {natsgo.ErrConnectionReconnecting},
+		"refused":          {natsgo.ErrAuthorization},
+		"not permitted":    {natsgo.ErrPermissionViolation},
+		"not enabled":      {jetstream.ErrJetStreamNotEnabled},
+		"found on confirm": {jetstream.ErrConsumerNotFound, nil},
+		"lost on confirm":  {jetstream.ErrStreamNotFound, natsgo.ErrTimeout},
+	} {
+		for _, partitions := range []int{0, 2} {
+			t.Run(fmt.Sprint(name, "/", partitions), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					js, cfg := fixture()
+					cfg.Partitions = partitions
+					s := sourceFor(t, cfg)
+					c := js.consumers[0]
+					c.silent, c.lookupErrs = true, lookup
+					c.wait = []*batch{{msgs: incoming().msgs, err: jetstream.ErrNoHeartbeat}}
+					type fetched struct {
+						ds  []dove.Delivery
+						err error
+					}
+					got := make(chan fetched, 1)
+					go func() {
+						ds, err := s.Fetch(t.Context(), 1)
+						got <- fetched{ds, err}
+					}()
+					time.Sleep(time.Minute)
+					synctest.Wait()
+					select {
+					case f := <-got:
+						t.Fatal("source stopped", f.err)
+					default:
+					}
+					c.mu.Lock()
+					if c.lookups == 0 || c.lookups > 13 {
+						t.Errorf("%d lookups in a minute", c.lookups)
+					}
+					c.silent, c.batch = false, []*batch{incoming(makeMsg())}
+					c.mu.Unlock()
+					if partitions == 0 {
+						return // The fake's blocking pull never ends; Close interrupts it.
+					}
+					f := <-got
+					requireOK(t, f.err)
+					requireOK(t, f.ds[0].Ack(t.Context()))
+				})
+			})
+		}
+	}
+}
+
+// An idle consumer that answers is not looked up.
+func TestIdlePullsSkipLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		js, cfg := fixture()
+		cfg.Partitions = 2
+		s := sourceFor(t, cfg)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		_, err := s.Fetch(ctx, 1)
+		requireError(t, err, context.DeadlineExceeded)
+		if n := js.consumers[0].lookups + js.consumers[1].lookups; n != 0 {
+			t.Fatal(n)
+		}
 	})
 }
 

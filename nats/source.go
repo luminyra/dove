@@ -34,6 +34,20 @@ const maxRetryWait = 5 * time.Second
 // ever, but redeliveries in a burst cost one lookup.
 const metaRecheck = time.Second
 
+// unanswered is how long the client waits for the answer to a pull that asks
+// only for messages already there. The server answers such a pull at once,
+// also when there are none.
+const unanswered = time.Second
+
+// A pull of a deleted consumer goes unanswered, as it does during an outage,
+// so the source then asks whether the consumer exists: at most once per
+// goneInterval, and again after goneConfirm before it takes the consumer for
+// deleted, in case a server that is starting answered too early.
+const (
+	goneInterval = 5 * time.Second
+	goneConfirm  = time.Second
+)
+
 // Source pulls messages from durable JetStream consumers. Close releases its
 // local receipts and partition claims while retaining server-side offsets.
 type Source struct {
@@ -51,6 +65,8 @@ type Source struct {
 	done       chan struct{}
 	pull       chan struct{}
 	next       int
+	// goneChecked is when a consumer was last looked up; pull guards it.
+	goneChecked time.Time
 	// mu guards active only; no network request runs while it is held.
 	mu      sync.Mutex
 	active  map[*delivery]struct{}
@@ -234,7 +250,9 @@ func (s *Source) As(target any) bool {
 // transient cluster failures, such as a leader election or a rolling restart.
 // Errors that retrying cannot clear, such as a deleted consumer or stream or
 // a permission violation, are marked with dove.Permanent and stop a
-// dove.Consumer. After Close, Fetch returns io.ErrClosedPipe.
+// dove.Consumer. A deletion is noticed within seconds, also between pulls,
+// and matches jetstream.ErrConsumerDeleted; a source whose consumer was made
+// anew by then may go on with it. After Close, Fetch returns io.ErrClosedPipe.
 func (s *Source) Fetch(ctx context.Context, max int) ([]dove.Delivery, error) {
 	if max <= 0 {
 		return nil, errors.New("dove/nats: fetch limit must be positive")
@@ -340,6 +358,7 @@ func (s *Source) poll(ctx context.Context, max int) ([]dove.Delivery, error) {
 //     out. Fetch checks the caller's own deadline first.
 //   - nats.ErrNoResponders and jetstream.ErrNoStreamResponse: a 503 status,
 //     no server answers for the consumer or stream, as while it has no leader.
+//     pullBatch checks first that they still exist.
 //   - jetstream.ErrConsumerLeadershipChanged and jetstream.ErrServerShutdown:
 //     409 statuses that end a pull request, which can be issued again.
 //   - jetstream.ErrNoHeartbeat: a pull lost contact with its server.
@@ -390,6 +409,7 @@ func (s *Source) pullBatch(ctx context.Context, part, limit int, wait bool) ([]d
 		}
 	}
 	var batch jetstream.MessageBatch
+	start := time.Now()
 	if wait {
 		batch, err = s.consumers[part].Fetch(limit, jetstream.FetchContext(ctx))
 	} else {
@@ -405,10 +425,46 @@ func (s *Source) pullBatch(ctx context.Context, part, limit int, wait bool) ([]d
 		cancel()
 		err = errors.Join(err, releaseErr)
 	}
+	silent := err == nil && !wait && len(ds) == 0 && time.Since(start) >= unanswered
+	if silent || errors.Is(err, natsgo.ErrNoResponders) || errors.Is(err, jetstream.ErrNoStreamResponse) || errors.Is(err, jetstream.ErrNoHeartbeat) {
+		if goneErr := s.gone(ctx, part); goneErr != nil {
+			return nil, goneErr
+		}
+	}
 	if errors.Is(err, jetstream.ErrNoHeartbeat) {
 		return nil, nil
 	}
 	return ds, err
+}
+
+// gone returns an error matching jetstream.ErrConsumerDeleted when the server
+// says, twice, that a consumer or its stream does not exist. It returns nil
+// when the consumer exists, also one made anew under the same name, which the
+// source goes on with, and when the lookup is inconclusive: a timeout, a lost
+// connection, refused credentials or a missing leader are an outage to wait
+// out.
+func (s *Source) gone(ctx context.Context, part int) error {
+	if !s.goneChecked.IsZero() && time.Since(s.goneChecked) < goneInterval {
+		return nil
+	}
+	defer func() { s.goneChecked = time.Now() }()
+	missing := func() error {
+		ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
+		defer cancel()
+		_, err := s.consumers[part].Info(ctx)
+		if errors.Is(err, jetstream.ErrConsumerNotFound) || errors.Is(err, jetstream.ErrStreamNotFound) {
+			return err
+		}
+		return nil
+	}
+	if missing() == nil {
+		return nil
+	}
+	sleep(ctx, goneConfirm)
+	if err := missing(); err != nil {
+		return fmt.Errorf("%w: %w", jetstream.ErrConsumerDeleted, err)
+	}
+	return nil
 }
 
 func (s *Source) receive(ctx context.Context, batch jetstream.MessageBatch, lease string, rev uint64) ([]dove.Delivery, error) {

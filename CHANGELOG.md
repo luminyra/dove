@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [nats 0.7.3] - 2026-12-22
+
+Released as `nats/v0.7.3`.
+
+### Fixed
+
+- nats: a connection opened with `Connect` keeps reconnecting while the server refuses its credentials. Before, the client closed it for good on the second refusal by the same server, so a credential rotation or a restart with a stale user file stopped every consumer with `nats: connection closed`. The first connection still fails at once unless `Retry` is set.
+- nats: a `Source` notices that its durable or stream was deleted while it was not waiting in a pull, as during a handler, and on a partitioned subscription at any time. Before, it went on for ever without messages or an error. `Fetch` now fails with the permanent `jetstream.ErrConsumerDeleted`, as it did for a deletion during a pull, and `Consumer.Wait` returns it. The source looks its consumer up only after unanswered pulls, at most every 5 seconds, and outages, leader elections and refused credentials still never stop it. A service that ends when `Wait` returns will now end in this case instead of idling: subscribe again to make the durable anew.
+
 ## [nats 0.7.2, outbox 0.5.1, smtp 0.3.2] - 2026-12-20
 
 Released as `nats/v0.7.2`, `outbox/v0.5.1`, `smtp/v0.3.2`.
