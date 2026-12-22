@@ -7,6 +7,7 @@ import (
 
 	"github.com/luminyra/dove"
 	"github.com/luminyra/dove/nats"
+	"github.com/luminyra/resil"
 	natsgo "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -59,6 +60,34 @@ func ExampleNewStreamPublisher() {
 	})
 	if err := publisher.Publish(context.Background(), dove.Message{Topic: "orders.paid", Key: "42"}); err != nil {
 		log.Print(err)
+	}
+}
+
+func ExampleNewSubscriber() {
+	subscriber, err := nats.NewSubscriber(nats.Config{
+		Stream: "ORDERS",
+		// A new group takes the orders from now on, not the whole stream.
+		Consumer: func(c *jetstream.ConsumerConfig) { c.DeliverPolicy = jetstream.DeliverNewPolicy },
+	}, nats.Subscription{Topic: "orders.>", Group: "payments"}, nats.SubscriberOptions{
+		Connect: func() (*natsgo.Conn, error) {
+			return nats.Connect(nats.Connection{URL: natsgo.DefaultURL}, nats.ConnectOptions{Name: "payments", Retry: true})
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// The consumer starts without the stream, and runs on when it is deleted.
+	consumer := dove.NewConsumer(subscriber, func(_ context.Context, msg dove.Message) error {
+		log.Print(msg.ID)
+		return nil
+	}, dove.ConsumerConfig{MaxAttempts: 100, Backoff: resil.Retry{Delay: time.Second, MaxDelay: 5 * time.Minute}})
+	if err := consumer.Start(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := consumer.Shutdown(ctx); err != nil {
+		log.Print(consumer.Close())
 	}
 }
 

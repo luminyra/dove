@@ -162,7 +162,7 @@ func (b *broker) Subscribe(topic, group string) (dove.Source, error) {
 	}
 	cfg := b.cfg
 	cfg.Topic, cfg.Group, cfg.Durable = topic, group, ""
-	s, err := newSource(cfg, &b.info, false)
+	s, err := newSource(context.Background(), cfg, &b.info, false)
 	if err != nil {
 		return nil, err
 	}

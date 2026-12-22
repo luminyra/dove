@@ -98,8 +98,8 @@ Use `dove.FromContext(ctx)` inside a handler to read its `HandlerInfo`. A source
   and stops with `jetstream.ErrConsumerDeleted` once it is told twice that it
   does not; a timeout, a lost connection or a missing leader never counts as a
   deletion. `NewSubscription` makes the durable again, starting where
-  `DeliverPolicy` says. A durable already made anew under the same name is used
-  on. A failed
+  `DeliverPolicy` says, and [`NewSubscriber`](#outlive-the-stream) does so by
+  itself. A durable already made anew under the same name is used on. A failed
   claim renewal cancels only that partition's handler, leaving its message to
   be redelivered once the claim expires. A failed settlement stops the heartbeat. An unconfirmed message can be redelivered after AckWait and any remaining partition lease expire. Settlements and claim renewals of
   different receipts run in parallel. Idle partitions are polled less often,
@@ -153,6 +153,41 @@ publisher := nats.NewStreamPublisher(js, jetstream.StreamConfig{
 })
 app.Add(srv.Serve("relay", box.Relay(publisher, outbox.RelayConfig{})))
 ```
+
+### Outlive the stream
+
+A service that consumes the events of another should start before that service
+has created its stream, and serve on when the stream is deleted.
+`nats.NewSubscriber` returns a source for this. It subscribes on the first
+`Fetch`, and again whenever its durable or stream was deleted; only `Close`
+ends it, so a consumer of it stops at `Shutdown` alone. The consumer waits its
+`Backoff`, at most 30 seconds, between tries, and logs each failure.
+
+```go
+subscriber, err := nats.NewSubscriber(
+    nats.Config{JS: js, Stream: "ORDERS"},
+    nats.Subscription{Topic: "orders.>", Group: "payments"},
+    nats.SubscriberOptions{Logger: logger},
+)
+if err != nil {
+    return err
+}
+app.Add(srv.Serve("orders", dove.NewConsumer(subscriber, chargeOrder, dove.ConsumerConfig{
+    MaxAttempts: 100, // math.MaxInt32 for an event that must not be given up
+    Backoff:     resil.Retry{Delay: time.Second, MaxDelay: 5 * time.Minute, Jitter: 0.2},
+    Logger:      logger,
+})))
+```
+
+`Config.Consumer` sets where a new durable starts. By default it is the
+beginning of the stream, also for a durable made again after its deletion;
+with `jetstream.DeliverNewPolicy` the group skips what was published before,
+and what is published between the deletion and the next subscription.
+`SubscriberOptions.Connect` gives the subscriber a connection of its own,
+which it opens again when it was closed for good and closes at the end; leave
+it nil to share the connection of `Config.JS`. Handlers that run when the
+subscription ends finish and settle on the old one. `Shutdown` waits for
+running handlers within its context, also while the server is away.
 
 ## Push to a node
 

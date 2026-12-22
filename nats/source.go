@@ -78,29 +78,23 @@ type Source struct {
 // ignores the deprecated Topic, Group and Durable of cfg.
 func NewSubscription(cfg Config, sub Subscription) (*Source, error) {
 	cfg.Topic, cfg.Group, cfg.Durable = sub.Topic, sub.Group, sub.Durable
-	return newSource(cfg, nil, true)
+	return newSource(context.Background(), cfg, nil, true)
 }
 
 // NewSource opens a subscription using cfg.Topic, cfg.Group and cfg.Durable.
 //
 // Deprecated: Use NewSubscription, which takes them in a Subscription.
 func NewSource(cfg Config) (*Source, error) {
-	return newSource(cfg, nil, true)
+	return newSource(context.Background(), cfg, nil, true)
 }
 
 // newSource names an unpartitioned consumer after its group and subject when
 // readable is set, and after their digest otherwise, as Broker.Subscribe does.
-func newSource(cfg Config, stream *jetstream.StreamConfig, readable bool) (*Source, error) {
-	if err := cfg.validate(); err != nil {
+func newSource(ctx context.Context, cfg Config, stream *jetstream.StreamConfig, readable bool) (*Source, error) {
+	if err := cfg.validateSource(); err != nil {
 		return nil, err
 	}
-	if cfg.Topic == "" || cfg.Group == "" {
-		return nil, errors.New("dove/nats: topic and group are required")
-	}
-	if cfg.Durable != "" && (cfg.Partitions > 0 || len(cfg.Durable) > maxDurable || strings.ContainsAny(cfg.Durable, invalidDurable)) {
-		return nil, fmt.Errorf("dove/nats: invalid durable %q; it cannot contain whitespace, '.', '*', '>', '/' or '\\', exceed %d bytes, or name partitioned consumers", cfg.Durable, maxDurable)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 	s := &Source{cfg: cfg, pull: make(chan struct{}, 1), done: make(chan struct{}), active: make(map[*delivery]struct{})}
 	if stream == nil && cfg.Partitions > 0 {
@@ -156,6 +150,19 @@ func newSource(cfg Config, stream *jetstream.StreamConfig, readable bool) (*Sour
 	s.close = sync.OnceValue(s.shutdown)
 	go s.maintain()
 	return s, nil
+}
+
+func (cfg *Config) validateSource() error {
+	if err := cfg.validate(); err != nil {
+		return err
+	}
+	if cfg.Topic == "" || cfg.Group == "" {
+		return errors.New("dove/nats: topic and group are required")
+	}
+	if cfg.Durable != "" && (cfg.Partitions > 0 || len(cfg.Durable) > maxDurable || strings.ContainsAny(cfg.Durable, invalidDurable)) {
+		return fmt.Errorf("dove/nats: invalid durable %q; it cannot contain whitespace, '.', '*', '>', '/' or '\\', exceed %d bytes, or name partitioned consumers", cfg.Durable, maxDurable)
+	}
+	return nil
 }
 
 // invalidDurable lists the characters JetStream refuses in consumer names.
@@ -679,6 +686,13 @@ func (s *Source) forget(d *delivery) {
 	if d.unlink != nil {
 		d.unlink()
 	}
+}
+
+// idle reports whether the source holds no receipt.
+func (s *Source) idle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.active) == 0
 }
 
 // isActive reports whether the source still settles d.
