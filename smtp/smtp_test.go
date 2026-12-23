@@ -202,6 +202,53 @@ func TestQuitFailureAfterAcceptedData(t *testing.T) {
 	}
 }
 
+// The Message-ID that a server gives the mail, as Cloudflare Email Service
+// does, comes back from Send and is in the log.
+func TestSendReturnsTheAssignedMessageID(t *testing.T) {
+	for reply, want := range map[string]string{
+		"250 2.0.0 Ok <jZTWt0pQO4p2@shop.example>": "<jZTWt0pQO4p2@shop.example>",
+		"250 2.0.0 Ok":                          "",
+		"250 2.0.0 Ok: queued as <4F2A1>":       "",
+		"250-2.0.0 Ok\r\n250 <a.b-1@c.example>": "<a.b-1@c.example>",
+	} {
+		server := smtptest.Start(t)
+		server.Fail(".", reply)
+		var logs bytes.Buffer
+		p, err := New(Config{Addr: server.Addr, From: "no-reply@example.test", Security: Plaintext}, slog.New(slog.NewTextHandler(&logs, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := p.Send(t.Context(), "m-1", Mail{To: "ada@example.test", Subject: "Hi", Text: "x"})
+		if err != nil || id != want {
+			t.Errorf("%q: got %q, %v; want %q", reply, id, err, want)
+		}
+		if got := strings.Contains(logs.String(), "message_id="); got != (want != "") {
+			t.Errorf("%q: logged %s", reply, logs.String())
+		}
+	}
+}
+
+// Send tells a refusal for good from a failure that may pass, as Publish does.
+func TestSendTellsRefusalsFromFailures(t *testing.T) {
+	for reply, permanent := range map[string]bool{
+		"451 4.7.1 daily sending limit exceeded": false,
+		"421 try again later":                    false,
+		"":                                       false,
+		"554 5.7.1 recipient is suppressed":      true,
+	} {
+		server := smtptest.Start(t)
+		server.Fail(".", reply)
+		p, err := New(Config{Addr: server.Addr, From: "no-reply@example.test", Security: Plaintext}, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := p.Send(t.Context(), "m-1", Mail{To: "ada@example.test", Subject: "Hi", Text: "x"})
+		if err == nil || id != "" || isPermanent(err) != permanent {
+			t.Errorf("%q: got %q, %v; want permanent %v", reply, id, err, permanent)
+		}
+	}
+}
+
 func TestMiddlewareWrapsEachDelivery(t *testing.T) {
 	server := smtptest.Start(t)
 	var order []string

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- smtp: `Publisher.Send` sends one mail and returns the Message-ID that the server names in its reply, for servers that replace the mail's own, as Cloudflare Email Service does. The "mail sent" log line carries it as `message_id`, for `Publish` and `Handle` too.
+
 ## [nats 0.8.0, outbox 0.6.0, smtp 0.3.3] - 2026-12-23
 
 Released as `nats/v0.8.0`, `outbox/v0.6.0`, `smtp/v0.3.3`.

@@ -29,6 +29,7 @@ import (
 	netsmtp "net/smtp"
 	"net/textproto"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -230,6 +231,22 @@ func (p *Publisher) Handle(ctx context.Context, msg dove.Message) error {
 	return nil
 }
 
+// Send sends m now and returns the Message-ID that the server names in its
+// reply to the data, in angle brackets, or "" when it names none. Servers
+// that replace the mail's own Message-ID, as Cloudflare Email Service does,
+// name theirs there, which their logs and delivery events then use. id is
+// what the ID of a message is to Publish: the same for each attempt at the
+// same mail. Errors are those of Publish. Middleware given to New does not
+// wrap it. Its log holds neither the subject nor the server's reply, which
+// may quote the mail; a *textproto.Error in the error has the reply.
+func (p *Publisher) Send(ctx context.Context, id string, m Mail) (string, error) {
+	assigned, err := p.attempt(ctx, id, m)
+	if err == nil {
+		p.logSent(ctx, id, assigned)
+	}
+	return assigned, p.settle(ctx, id, err)
+}
+
 // dropError is the failure of a message that can never be sent.
 type dropError struct {
 	err   error
@@ -255,18 +272,38 @@ func (p *Publisher) handle(ctx context.Context, msg dove.Message) error {
 	if err := json.Unmarshal(msg.Payload, &m); err != nil {
 		return &dropError{err: fmt.Errorf("smtp: unreadable message: %w", err)}
 	}
-	err := p.send(ctx, m, msg.ID)
-	if failed, ok := errors.AsType[*stageError](err); ok {
-		if reply, ok := failed.refusal(); ok {
-			p.logger.DebugContext(ctx, "mail refused by the server", slog.String("id", msg.ID), slog.String("stage", failed.stage),
+	assigned, err := p.attempt(ctx, msg.ID, m)
+	if err == nil {
+		p.logSent(ctx, msg.ID, assigned, slog.String("subject", m.Subject))
+	}
+	if dropped, ok := errors.AsType[*dropError](err); ok {
+		if reply, ok := errors.AsType[*textproto.Error](err); ok {
+			p.logger.DebugContext(ctx, "mail refused by the server", slog.String("id", msg.ID), slog.String("stage", dropped.stage),
 				slog.Int("code", reply.Code), slog.String("reply", reply.Msg))
-			return &dropError{err: err, stage: failed.stage, code: reply.Code}
 		}
 	}
-	if err == nil {
-		p.logger.InfoContext(ctx, "mail sent", slog.String("id", msg.ID), slog.String("subject", m.Subject))
-	}
 	return err
+}
+
+// attempt sends m once, as handle does, and returns the Message-ID that the
+// server gave it.
+func (p *Publisher) attempt(ctx context.Context, id string, m Mail) (string, error) {
+	assigned, err := p.send(ctx, m, id)
+	if failed, ok := errors.AsType[*stageError](err); ok {
+		if reply, ok := failed.refusal(); ok {
+			return "", &dropError{err: err, stage: failed.stage, code: reply.Code}
+		}
+	}
+	return assigned, err
+}
+
+// logSent logs a mail that the server took.
+func (p *Publisher) logSent(ctx context.Context, id, assigned string, attrs ...slog.Attr) {
+	attrs = append([]slog.Attr{slog.String("id", id)}, attrs...)
+	if assigned != "" {
+		attrs = append(attrs, slog.String("message_id", assigned))
+	}
+	p.logger.LogAttrs(ctx, slog.LevelInfo, "mail sent", attrs...)
 }
 
 // deliverOne sends one message for Publish. It logs why a message can never
@@ -274,15 +311,20 @@ func (p *Publisher) handle(ctx context.Context, msg dove.Message) error {
 // and so does the server's reply, which may quote it, except at debug level:
 // the message ID leads to it for whoever may read the outbox.
 func (p *Publisher) deliverOne(ctx context.Context, msg dove.Message) error {
-	err := p.handle(ctx, msg)
+	return p.settle(ctx, msg.ID, p.handle(ctx, msg))
+}
+
+// settle logs err, the outcome of an attempt at the message id, when it can
+// never be sent, and marks it permanent.
+func (p *Publisher) settle(ctx context.Context, id string, err error) error {
 	dropped, ok := errors.AsType[*dropError](err)
 	switch {
 	case !ok:
 		return err
 	case dropped.stage == "":
-		p.logger.ErrorContext(ctx, "mail cannot be sent: unreadable message", slog.String("id", msg.ID), slog.Any("error", dropped.err))
+		p.logger.ErrorContext(ctx, "mail cannot be sent: unreadable message", slog.String("id", id), slog.Any("error", dropped.err))
 	default:
-		p.logger.WarnContext(ctx, "mail refused by the server", slog.String("id", msg.ID), slog.String("stage", dropped.stage), slog.Int("code", dropped.code))
+		p.logger.WarnContext(ctx, "mail refused by the server", slog.String("id", id), slog.String("stage", dropped.stage), slog.Int("code", dropped.code))
 	}
 	return dove.Permanent(err)
 }
@@ -321,16 +363,16 @@ func (e *stageError) refusal() (*textproto.Error, bool) {
 	return reply, true
 }
 
-func (p *Publisher) send(ctx context.Context, m Mail, messageID string) error {
+func (p *Publisher) send(ctx context.Context, m Mail, messageID string) (string, error) {
 	to, err := mail.ParseAddress(m.To)
 	if err != nil {
-		return &stageError{stageRcpt, &textproto.Error{Code: 501, Msg: "invalid recipient"}}
+		return "", &stageError{stageRcpt, &textproto.Error{Code: 501, Msg: "invalid recipient"}}
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", p.cfg.Addr)
 	if err != nil {
-		return &stageError{stageConnect, err}
+		return "", &stageError{stageConnect, err}
 	}
 	// Closing the connection interrupts a blocked read or write when ctx
 	// ends, such as when a relay stops, before the deadline.
@@ -344,49 +386,67 @@ func (p *Publisher) send(ctx context.Context, m Mail, messageID string) error {
 	c, err := netsmtp.NewClient(conn, p.host)
 	if err != nil {
 		conn.Close()
-		return &stageError{stageGreeting, err}
+		return "", &stageError{stageGreeting, err}
 	}
 	defer c.Close()
 	// Calling Hello makes a failed EHLO show as such rather than as the
 	// failure of the command that follows.
 	if err := c.Hello(p.localName); err != nil {
-		return &stageError{stageEHLO, err}
+		return "", &stageError{stageEHLO, err}
 	}
 	if p.cfg.Security == StartTLS {
 		if ok, _ := c.Extension("STARTTLS"); !ok {
-			return errors.New("smtp: the server does not offer STARTTLS")
+			return "", errors.New("smtp: the server does not offer STARTTLS")
 		}
 		if err := c.StartTLS(tlsConfig); err != nil {
-			return &stageError{stageStartTLS, err}
+			return "", &stageError{stageStartTLS, err}
 		}
 	}
 	if p.cfg.Username != "" {
 		if err := c.Auth(netsmtp.PlainAuth("", p.cfg.Username, p.cfg.Password, p.host)); err != nil {
-			return &stageError{stageAuth, err}
+			return "", &stageError{stageAuth, err}
 		}
 	}
 	if err := c.Mail(p.from.Address); err != nil {
-		return &stageError{stageMail, err}
+		return "", &stageError{stageMail, err}
 	}
 	if err := c.Rcpt(to.Address); err != nil {
-		return &stageError{stageRcpt, err}
+		return "", &stageError{stageRcpt, err}
 	}
-	w, err := c.Data()
+	reply, err := data(c.Text, p.compose(to, m, messageID))
 	if err != nil {
-		return &stageError{stageData, err}
-	}
-	if _, err := w.Write(p.compose(to, m, messageID)); err != nil {
-		return &stageError{stageData, err}
-	}
-	if err := w.Close(); err != nil {
-		return &stageError{stageData, err}
+		return "", &stageError{stageData, err}
 	}
 	// The server has accepted the message, so a failed QUIT must not send it
 	// again.
 	if err := c.Quit(); err != nil {
 		p.logger.DebugContext(ctx, "QUIT failed after the mail was accepted", slog.Any("error", err))
 	}
-	return nil
+	return assignedID.FindString(reply), nil
+}
+
+// assignedID finds the Message-ID in a reply such as
+// "2.0.0 Ok <jZTWt0pQO4p2LG7B@shop.example>".
+var assignedID = regexp.MustCompile(`<[^<>\s@]+@[^<>\s@]+>`)
+
+// data sends body with DATA and returns the server's reply to it, which the
+// Data method of net/smtp does not give.
+func data(conn *textproto.Conn, body []byte) (string, error) {
+	if err := conn.PrintfLine("DATA"); err != nil {
+		return "", err
+	}
+	if _, _, err := conn.ReadResponse(354); err != nil {
+		return "", err
+	}
+	w := conn.DotWriter()
+	if _, err := w.Write(body); err != nil {
+		return "", err
+	}
+	if err := w.Close(); err != nil {
+		return "", err
+	}
+	_, reply, err := conn.ReadResponse(250)
+	return reply, err
 }
 
 // compose writes a plain-text message, or a multipart/alternative one when
