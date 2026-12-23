@@ -1,6 +1,7 @@
 package nats
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -109,7 +110,8 @@ func (s *Subscriber) Fetch(ctx context.Context, max int) ([]dove.Delivery, error
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
 	}
-	if err := context.Cause(ctx); err != nil {
+	// Close may have ended s.ctx without interrupt having run yet.
+	if err := cmp.Or(context.Cause(s.ctx), context.Cause(ctx)); err != nil {
 		return nil, err
 	}
 	s.retired = slices.DeleteFunc(s.retired, func(src *Source) bool {
