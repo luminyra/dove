@@ -29,7 +29,9 @@ import (
 // JSON decoders fill them; the others are set in code.
 type RelayConfig struct {
 	// Interval is the time between polls, from the end of one to the start
-	// of the next. Zero selects 500 milliseconds. Wake polls at once.
+	// of the next. Zero selects 500 milliseconds. Wake polls at once, and so
+	// does the relay itself while a full batch goes out and more rows are
+	// due; a poll that publishes less than it fails waits for Interval.
 	Interval time.Duration `toml:"interval" json:"interval" env:"INTERVAL" default:"500ms" usage:"time between polls"`
 	// BatchSize limits the number of rows forwarded per poll. Zero selects 100.
 	BatchSize int `toml:"batch_size" json:"batch_size" env:"BATCH_SIZE" default:"100" usage:"most rows forwarded per poll"`
@@ -89,6 +91,10 @@ type Relay struct {
 	wake      chan struct{} // Holds one pending wake.
 	stop      chan struct{} // Closed when the relay stops polling.
 	stopOnce  sync.Once
+
+	// Only one poll runs at a time, and these belong to it.
+	backlog    []int     // Lanes that the last poll left with rows due.
+	discovered time.Time // When the lanes with rows due were last read.
 }
 
 // Relay constructs a single-use endpoint.
@@ -105,7 +111,8 @@ type Relay struct {
 // The relay polls when it starts, then Interval after each poll. Wake, or
 // Outbox.Wake, makes it poll at once, such as right after a transaction that
 // staged messages commits; polling remains for the messages that other
-// processes stage. A message whose DeliverAt is in the future waits in the
+// processes stage. While more rows are due than BatchSize and they go out,
+// polls follow each other without a pause. A message whose DeliverAt is in the future waits in the
 // table until then, holding back the later messages of its key.
 //
 // Delivery is at least once. A crash after publication and before the
@@ -181,7 +188,7 @@ func (s *atStart) Next(after time.Time) time.Time {
 }
 
 // Start schedules forwarding and cleanup. The relay polls at once, then
-// Interval after each poll, or sooner when woken.
+// Interval after each poll, or sooner when woken or with rows left over.
 func (r *Relay) Start(ctx context.Context) error {
 	if r.setupErr != nil {
 		return r.setupErr
@@ -216,8 +223,8 @@ func (r *Relay) Wake() {
 	}
 }
 
-// run polls until the relay stops: at once, then Interval after each poll
-// or when woken. A poll's failure is logged and the next poll follows as
+// run polls until the relay stops: at once, then Interval after each poll,
+// when woken, or without a pause when the poll left a backlog. A poll's failure is logged and the next poll follows as
 // usual; a lane whose publisher panics fails like any other.
 func (r *Relay) run(ctx context.Context) error {
 	r.box.register(r, true)
@@ -230,6 +237,7 @@ func (r *Relay) run(ctx context.Context) error {
 			return nil
 		case <-timer.C:
 		case <-r.wake:
+			r.backlog = nil // Look for the lane that the wake is about.
 		}
 		select {
 		case <-r.stop:
@@ -241,7 +249,11 @@ func (r *Relay) run(ctx context.Context) error {
 		}
 		// A wake that came in during the poll is still pending and cuts
 		// this wait short.
-		timer.Reset(r.cfg.Interval)
+		if len(r.backlog) > 0 {
+			timer.Reset(0)
+		} else {
+			timer.Reset(r.cfg.Interval)
+		}
 	}
 }
 
@@ -285,42 +297,73 @@ type outcome struct {
 	retry           time.Time
 }
 
+// poll forwards up to BatchSize rows, those of the backlog that the poll
+// before it left, or else of every lane with rows due. Discovery reads all
+// pending rows, so a relay working off a long backlog looks for other lanes
+// only once an Interval.
 func (r *Relay) poll(ctx context.Context) error {
-	// Discover the lanes with rows due, without locking them. Claim each one
-	// by its primary key afterwards.
+	lanes := r.backlog
+	r.backlog = nil
+	if len(lanes) == 0 || time.Since(r.discovered) >= r.cfg.Interval {
+		var err error
+		if lanes, err = r.discover(ctx); err != nil {
+			return err
+		}
+	}
+	var err error
+	r.backlog, err = r.forwardLanes(ctx, lanes)
+	return err
+}
+
+// discover returns the lanes with rows due, without locking them. Each one is
+// claimed by its primary key afterwards.
+func (r *Relay) discover(ctx context.Context) ([]int, error) {
+	r.discovered = time.Now()
 	query := "SELECT lane FROM " + r.box.table + " WHERE sent IS NULL AND dead IS NULL AND retry_at<=? GROUP BY lane ORDER BY MIN(seq)"
-	rows, err := r.box.db.QueryContext(ctx, r.box.bind(query), time.Now().UnixNano())
+	rows, err := r.box.db.QueryContext(ctx, r.box.bind(query), r.discovered.UnixNano())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var lanes []int
 	for rows.Next() {
 		var lane int
 		if err := rows.Scan(&lane); err != nil {
-			return errors.Join(err, rows.Close())
+			return nil, errors.Join(err, rows.Close())
 		}
 		lanes = append(lanes, lane)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
+		return nil, err
 	}
-	return r.forwardLanes(ctx, lanes)
+	return lanes, nil
 }
 
 // laneResult reports a lane forwarded by forwardLanes.
 type laneResult struct {
-	lane, limit, done int
-	err               error
+	lane, limit int
+	// done rows were forwarded or became dead letters; sent ones were
+	// published, and failed ones were not.
+	done, sent, failed int
+	more               bool // The lane has more rows that this poll had no room or time for.
+	err                error
 }
 
 // forwardLanes forwards lanes in their order, up to Concurrency at a time,
 // sharing BatchSize rows among them: each lane may take an equal part of the
 // rows not yet given to the lanes in progress, all of them when it is the
 // only one left, and what a lane does not forward goes back to the others.
-func (r *Relay) forwardLanes(ctx context.Context, lanes []int) error {
+//
+// It returns the lanes with rows left over, to forward without waiting for
+// Interval: the lanes it did not get to, then those that had more rows than
+// it took. It returns none when it published less than it failed, so that a
+// relay whose broker or database is down waits between polls, and so that
+// permanent failures do not run through the table.
+func (r *Relay) forwardLanes(ctx context.Context, lanes []int) ([]int, error) {
 	results := make(chan laneResult)
 	remaining, inflight, next := r.cfg.BatchSize, 0, 0
 	var failures []error
+	var partial []int
+	sent, failed := 0, 0
 	for {
 		for inflight < r.cfg.Concurrency && next < len(lanes) && remaining > 0 && ctx.Err() == nil {
 			share := min(r.cfg.Concurrency-inflight, len(lanes)-next)
@@ -330,10 +373,11 @@ func (r *Relay) forwardLanes(ctx context.Context, lanes []int) error {
 			lane := lanes[next]
 			next++
 			go func() {
-				res := laneResult{lane: lane, limit: limit}
-				if p := errs.Recover(func() { res.done, res.err = r.forwardLane(ctx, lane, limit) }); p != nil {
-					res.err = p
+				var res laneResult
+				if p := errs.Recover(func() { res, res.err = r.forwardLane(ctx, lane, limit) }); p != nil {
+					res = laneResult{failed: 1, err: p}
 				}
+				res.lane, res.limit = lane, limit
 				results <- res
 			}()
 		}
@@ -343,34 +387,51 @@ func (r *Relay) forwardLanes(ctx context.Context, lanes []int) error {
 		res := <-results
 		inflight--
 		remaining += res.limit - res.done
+		sent += res.sent
+		failed += res.failed
+		if res.more && res.sent > res.failed {
+			partial = append(partial, res.lane)
+		}
 		if res.err != nil && ctx.Err() == nil {
 			failures = append(failures, fmt.Errorf("outbox: lane %d: %w", res.lane, res.err))
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	return errors.Join(failures...)
+	var backlog []int
+	if sent > failed {
+		backlog = append(slices.Clone(lanes[next:]), partial...)
+	}
+	return backlog, errors.Join(failures...)
 }
 
 // forwardLane claims lane, publishes up to limit of its rows and records the
-// results. It returns the number of rows it forwarded or made dead letters.
-func (r *Relay) forwardLane(ctx context.Context, lane, limit int) (int, error) {
+// results. An error of the database counts as a failed row.
+func (r *Relay) forwardLane(ctx context.Context, lane, limit int) (laneResult, error) {
 	owner, _ := envelope.Stamp("", time.Time{})
 	claimed := time.Now()
 	batch, err := r.claim(ctx, lane, limit, owner, claimed)
-	if err != nil || len(batch) == 0 {
-		return 0, err
+	if err != nil {
+		return laneResult{failed: 1}, err
+	}
+	if len(batch) == 0 {
+		return laneResult{}, nil
 	}
 	// Publish before the lease can expire, leaving the rest of it as a
 	// margin for clocks and for the settling transaction.
 	pubCtx, cancel := context.WithDeadline(ctx, claimed.Add(r.cfg.Lease/2))
 	defer cancel()
 	results, failures := r.publish(pubCtx, batch)
-	done := 0
-	for _, res := range results {
-		if res.forwarded || res.dead {
-			done++
+	res := laneResult{more: len(batch) == limit || len(results) < len(batch)}
+	for _, row := range results {
+		if row.forwarded || row.dead {
+			res.done++
+		}
+		if row.err == nil {
+			res.sent++
+		} else {
+			res.failed++
 		}
 	}
 	// Settle even when the relay is stopping, each attempt within its own
@@ -381,12 +442,14 @@ func (r *Relay) forwardLane(ctx context.Context, lane, limit int) (int, error) {
 		return r.settle(ctx, lane, owner, results)
 	})
 	if err != nil {
-		return done, err
+		// Rows that were published but not marked go out again: not at once.
+		res.sent, res.failed = 0, res.failed+res.sent
+		return res, err
 	}
 	if err := ctx.Err(); err != nil {
-		return done, err
+		return res, err
 	}
-	return done, errors.Join(failures...)
+	return res, errors.Join(failures...)
 }
 
 // claim leases lane to owner and reads its next rows, skipping the keys that

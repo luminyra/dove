@@ -61,7 +61,7 @@ func TestRelaySchedulingAndRetention(t *testing.T) {
 		o := openOutbox(t)
 		created := time.Now().UTC()
 		due := created.Add(20 * time.Minute)
-		orders := []dove.Message{{ID: "a", Topic: "orders.timeout", Key: "account", Time: created, DeliverAt: due, Headers: map[string]string{"trace": "1"}, Payload: []byte("1")}, {ID: "b", Topic: "orders.timeout", Key: "account"}, {ID: "c", Topic: "orders.timeout", Key: "account"}}
+		orders := []dove.Message{{ID: "a", Topic: "orders.timeout", Key: "account", Time: created, DeliverAt: due, Headers: map[string]string{"trace": "1"}, Payload: []byte("1")}, {ID: "b", Topic: "orders.timeout", Key: "account"}, {ID: "c", Topic: "orders.timeout", Key: "account", DeliverAt: created.Add(40 * time.Minute)}}
 		stageForRelay(t, o, orders...)
 		var ids []string
 		calls := 0
@@ -90,7 +90,7 @@ func TestRelaySchedulingAndRetention(t *testing.T) {
 		}
 		// Polls at 0 and 15 minutes find a held, and b and c behind it. The
 		// poll at 30 minutes forwards a, after a retry, and b; the poll at 45
-		// minutes and a second forwards c.
+		// minutes and a second forwards c, held until then.
 		time.Sleep(45*time.Minute + 2*time.Second)
 		synctest.Wait()
 		if err := r.Shutdown(t.Context()); err != nil {
@@ -251,8 +251,8 @@ func TestRelayMarksPublishedKeysWhenAnotherFails(t *testing.T) {
 		return nil
 	}), RelayConfig{BatchSize: 1, Retry: resil.Retry{Attempts: 1}})
 	lane := int(sha256.Sum256([]byte(bad))[0])
-	if n, err := r.forwardLane(t.Context(), lane, 10); !errors.Is(err, fail) || n != 4 {
-		t.Fatalf("forwarded %d, err %v; want 4 and the failure", n, err)
+	if res, err := r.forwardLane(t.Context(), lane, 10); !errors.Is(err, fail) || res.done != 4 {
+		t.Fatalf("forwarded %d, err %v; want 4 and the failure", res.done, err)
 	}
 	if want := []string{"late-1", "late-2", "bad-1", "good-1", "good-2"}; !slices.Equal(seen, want) {
 		t.Fatalf("published %v, want %v", seen, want)
@@ -273,8 +273,8 @@ func TestRelayMarksPublishedKeysWhenAnotherFails(t *testing.T) {
 	}
 	execRelaySQL(t, o, "UPDATE dove_outbox SET retry_at=0")
 	seen, failing = nil, false
-	if n, err := r.forwardLane(t.Context(), lane, 10); err != nil || n != 2 || !slices.Equal(seen, []string{"bad-1", "bad-2"}) {
-		t.Fatalf("recovered lane forwarded %d with %v, err %v", n, seen, err)
+	if res, err := r.forwardLane(t.Context(), lane, 10); err != nil || res.done != 2 || !slices.Equal(seen, []string{"bad-1", "bad-2"}) {
+		t.Fatalf("recovered lane forwarded %d with %v, err %v", res.done, seen, err)
 	}
 	var n int
 	if err := o.db.QueryRow("SELECT COUNT(*) FROM dove_outbox WHERE sent IS NULL").Scan(&n); err != nil || n != 0 {
@@ -414,8 +414,8 @@ func TestRelayCancellationRollsBack(t *testing.T) {
 func TestRelayEmptyLane(t *testing.T) {
 	o := openOutbox(t)
 	r := o.Relay(dove.NewMemory(), RelayConfig{})
-	if n, err := r.forwardLane(t.Context(), 0, 2); err != nil || n != 0 {
-		t.Fatal(n, err)
+	if res, err := r.forwardLane(t.Context(), 0, 2); err != nil || res.done != 0 {
+		t.Fatal(res, err)
 	}
 	execRelaySQL(t, o, "DROP TABLE dove_outbox")
 	if _, err := r.forwardLane(t.Context(), 0, 2); err == nil {

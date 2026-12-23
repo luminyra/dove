@@ -9,6 +9,10 @@
 - nats: `NewStreamPublisher` returns a `Publisher` that creates its stream before the first publication when there is none, and again after a publication that found no stream, as when it was deleted. Timeouts and lost connections do not look the stream up. `EnsureStream` creates a stream that does not exist and leaves an existing one alone.
 - nats: `NewSubscriber` returns a `Source` that subscribes once its stream exists and again when its durable or stream was deleted, so its consumer neither needs the stream at the start nor stops with it. `SubscriberOptions.Connect` gives it a connection of its own, opened again after it was closed for good. `NewSubscription` is unchanged: its consumer still stops with `jetstream.ErrConsumerDeleted`.
 
+### Changed
+
+- outbox: a relay with more rows due than `BatchSize` polls again at once instead of after `Interval`, for as long as it publishes more messages than fail. With the defaults, a backlog drained at no more than about 170 messages a second whatever the publisher could take; 3000 messages now take 0.1 s to 0.7 s on PostgreSQL instead of 17 s. During an outage, and when messages are refused for good, polls remain `Interval` apart, so a relay neither spins nor turns its backlog into dead letters any faster. `BatchSize` and `Interval` no longer act as a rate limit: if the receiving side needs one, limit the publisher.
+
 ### Fixed
 - outbox: the hourly cleanup deletes expired deduplication claims in one pass over the table and by primary key. Before, each batch of 1000 searched the table again: with 100,000 expired claims among a million, cleanup took 18.5 s on PostgreSQL and 8.9 s on MySQL, and now takes 0.8 s and 3.8 s. It skips rows that others have locked, so it no longer waits for a handler or for another replica's cleanup, nor holds up claims behind such a wait. The tables are unchanged. On MySQL this needs version 8.0, or MariaDB 10.6, for `SKIP LOCKED`.
 

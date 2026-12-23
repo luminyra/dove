@@ -440,8 +440,8 @@ func TestClaimGivesUpOnALockedLane(t *testing.T) {
 	calls := 0
 	r := o.Relay(relaySinkFunc(func(context.Context, ...dove.Message) error { calls++; return nil }), RelayConfig{Interval: time.Millisecond})
 	start := time.Now()
-	if n, err := r.forwardLane(t.Context(), laneOf("k"), 10); err != nil || n != 0 || calls != 0 {
-		t.Fatal(n, calls, err)
+	if res, err := r.forwardLane(t.Context(), laneOf("k"), 10); err != nil || res.done != 0 || calls != 0 {
+		t.Fatal(res, calls, err)
 	}
 	if d := time.Since(start); d < time.Second/2 || d > 4*time.Second {
 		t.Fatalf("waited %v", d)
@@ -449,8 +449,8 @@ func TestClaimGivesUpOnALockedLane(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := r.forwardLane(t.Context(), laneOf("k"), 10); err != nil || n != 2 || calls != 2 {
-		t.Fatal(n, calls, err)
+	if res, err := r.forwardLane(t.Context(), laneOf("k"), 10); err != nil || res.done != 2 || calls != 2 {
+		t.Fatal(res, calls, err)
 	}
 }
 
