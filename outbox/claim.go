@@ -22,12 +22,19 @@ type claimer struct{ box *Outbox }
 
 var _ tick.Holder = claimer{}
 
-// Claim records key until expires, unless a live claim holds it.
+// Claim records key until expires, unless a live claim holds it. It fails if
+// expires has passed by the time the database has answered.
 func (c claimer) Claim(ctx context.Context, key string, expires time.Time) (bool, error) {
 	if !expires.After(time.Now()) {
 		return false, fmt.Errorf("outbox: claim %q expired before it was made", key)
 	}
-	return c.box.acquire(ctx, hashedKey("tick-claim\x00"+key), rand.Text(), expires)
+	won, err := c.box.acquire(ctx, hashedKey("tick-claim\x00"+key), rand.Text(), expires)
+	if won && !expires.After(time.Now()) {
+		// The statement may have run after an earlier winner's claim to the
+		// same occurrence expired.
+		return false, fmt.Errorf("outbox: claim %q expired while it was made", key)
+	}
+	return won, err
 }
 
 // Hold leases job until expires, unless another live lease holds it.

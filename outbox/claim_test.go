@@ -42,6 +42,45 @@ func TestClaimer(t *testing.T) {
 	}
 }
 
+// A claim that reaches the database only after the occurrence expired is
+// refused: the winner's row may have lapsed by then, or have been deleted.
+func TestClaimerLateArrival(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			o := openOutbox(t)
+			c := o.Claimer()
+			ctx := t.Context()
+			expires := time.Now().Add(time.Second)
+			if won, err := c.Claim(ctx, "job@1", expires); err != nil || !won {
+				t.Fatal(won, err)
+			}
+			o.db.SetMaxOpenConns(1)
+			conn, err := o.db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if won, err := c.Claim(ctx, "job@1", expires); err == nil || won {
+					t.Errorf("deleted=%v: a late claim got %v, %v", deleted, won, err)
+				}
+			}()
+			synctest.Wait() // The second claim waits for the connection.
+			time.Sleep(2 * time.Second)
+			if deleted {
+				if _, err := conn.ExecContext(ctx, "DELETE FROM dove_outbox_dedup"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+		})
+	}
+}
+
 // A lease keeps a job from running on two replicas at once until it is
 // released or expires; a stale holder cannot release its successor's lease.
 func TestClaimerHold(t *testing.T) {
