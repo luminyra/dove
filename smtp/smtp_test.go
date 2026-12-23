@@ -207,9 +207,11 @@ func TestQuitFailureAfterAcceptedData(t *testing.T) {
 func TestSendReturnsTheAssignedMessageID(t *testing.T) {
 	for reply, want := range map[string]string{
 		"250 2.0.0 Ok <jZTWt0pQO4p2@shop.example>": "<jZTWt0pQO4p2@shop.example>",
-		"250 2.0.0 Ok":                          "",
-		"250 2.0.0 Ok: queued as <4F2A1>":       "",
-		"250-2.0.0 Ok\r\n250 <a.b-1@c.example>": "<a.b-1@c.example>",
+		"250 2.0.0 Ok":                                 "",
+		"250 2.0.0 Ok: queued as <4F2A1>":              "",
+		"250-2.0.0 Ok\r\n250 <a.b-1@c.example>":        "<a.b-1@c.example>",
+		"250 accepted for <Ada@example.test> as <a@x>": "<a@x>",
+		"250 accepted for <ada@example.test>":          "",
 		// Callers store it, so only a short one of printable ASCII is one.
 		"250 Ok <a\x00b@x>":                             "",
 		"250 Ok <\xff\xfe@x>":                           "",
