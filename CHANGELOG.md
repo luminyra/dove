@@ -12,6 +12,7 @@
 ### Fixed
 
 - `Direct` forgets whose turn it is in a group when the group's last receiver detaches. Before, a program that opened inboxes with ever new names and a group kept one small entry for each until it exited.
+- smtp: an empty `Config.Security` selects `StartTLS`, as documented. Before, `New` and `Validate` refused it. It never sends in plain text: `Plaintext` still has to be asked for by name.
 
 ## [nats 0.7.3] - 2026-12-22
 

@@ -12,6 +12,7 @@ package smtp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -55,7 +56,7 @@ const (
 type Config struct {
 	// Addr is host:port.
 	Addr string `toml:"addr" json:"addr" env:"ADDR" required:"true" usage:"mail server host:port"`
-	// Security defaults to StartTLS.
+	// Security defaults to StartTLS, also when it is empty.
 	Security Security `toml:"security" json:"security" env:"SECURITY" default:"starttls" usage:"starttls, tls or none"`
 	// Username, when set, logs in with PLAIN authentication, which net/smtp
 	// allows only over TLS or to localhost.
@@ -88,7 +89,7 @@ func (cfg Config) Validate() error {
 			}
 			return nil
 		}),
-		veto.Field("security", cfg.Security, veto.OneOf(StartTLS, ImplicitTLS, Plaintext)),
+		veto.Field("security", cmp.Or(cfg.Security, StartTLS), veto.OneOf(StartTLS, ImplicitTLS, Plaintext)),
 		veto.Field("username", cfg.Username, func(username string) error {
 			// net/smtp refuses PLAIN authentication in the clear to any
 			// server but this machine, on every delivery.
@@ -171,6 +172,7 @@ func New(cfg Config, logger *slog.Logger, middleware ...dove.Middleware) (*Publi
 	if err != nil {
 		return nil, fmt.Errorf("smtp: %w", err)
 	}
+	cfg.Security = cmp.Or(cfg.Security, StartTLS)
 	host, _, _ := net.SplitHostPort(cfg.Addr)
 	from, _ := mail.ParseAddress(cfg.From)
 	if cfg.Timeout <= 0 {

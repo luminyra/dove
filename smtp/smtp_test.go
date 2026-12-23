@@ -246,6 +246,31 @@ func TestNew(t *testing.T) {
 	}
 }
 
+// An unset Security is StartTLS, never plain text: the server here offers no
+// STARTTLS, so nothing may reach it.
+func TestSecurityDefault(t *testing.T) {
+	cfg := Config{Addr: "mail.example.test:587", From: "a@example.test", Username: "u"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	server := smtptest.Start(t)
+	cfg.Addr, cfg.Username = server.Addr, ""
+	p, err := New(cfg, nil)
+	if err != nil || p.cfg.Security != StartTLS {
+		t.Fatalf("security %q, %v", p.cfg.Security, err)
+	}
+	msg, err := Message("mail", Mail{To: "ann@example.test", Subject: "Hi", Text: "Hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(t.Context(), msg); err == nil {
+		t.Fatal("the mail went out without TLS")
+	}
+	if n := len(server.Messages()); n != 0 {
+		t.Fatalf("%d mails reached the server", n)
+	}
+}
+
 func TestValidateReportsEveryProblem(t *testing.T) {
 	if err := (Config{Security: Plaintext}).Validate(); err != nil {
 		t.Fatalf("missing values are the required tags' job: %v", err)
