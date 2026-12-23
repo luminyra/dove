@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [nats 0.8.0, outbox 0.6.0, smtp 0.3.3] - 2026-12-23
+
+Released as `nats/v0.8.0`, `outbox/v0.6.0`, `smtp/v0.3.3`.
+
 ### Added
 
 - nats: `NewStreamPublisher` returns a `Publisher` that creates its stream before the first publication when there is none, and again after a publication that found no stream, as when it was deleted. Timeouts and lost connections do not look the stream up. `EnsureStream` creates a stream that does not exist and leaves an existing one alone.
@@ -10,6 +14,7 @@
 ### Changed
 
 - outbox: a relay with more rows due than `BatchSize` polls again at once instead of after `Interval`, for as long as it publishes more messages than fail. With the defaults, a backlog drained at no more than about 170 messages a second whatever the publisher could take; 3000 messages now take 0.1 s to 0.7 s on PostgreSQL instead of 17 s. During an outage, and when messages are refused for good, polls remain `Interval` apart, so a relay neither spins nor turns its backlog into dead letters any faster. `BatchSize` and `Interval` no longer act as a rate limit: if the receiving side needs one, limit the publisher.
+- nats, outbox and smtp require dove v0.6.0, and outbox tick v0.4.0.
 
 ### Fixed
 

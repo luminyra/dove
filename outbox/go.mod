@@ -6,10 +6,10 @@ require (
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/luminyra/coll v0.1.2
-	github.com/luminyra/dove v0.5.2
+	github.com/luminyra/dove v0.6.0
 	github.com/luminyra/errs v0.2.0
 	github.com/luminyra/resil v0.7.0
-	github.com/luminyra/tick v0.3.0
+	github.com/luminyra/tick v0.4.0
 	modernc.org/sqlite v1.64.0
 )
 

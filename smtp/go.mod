@@ -3,7 +3,7 @@ module github.com/luminyra/dove/smtp
 go 1.27
 
 require (
-	github.com/luminyra/dove v0.5.2
+	github.com/luminyra/dove v0.6.0
 	github.com/luminyra/veto v0.3.2
 )
 
