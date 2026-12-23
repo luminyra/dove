@@ -210,6 +210,14 @@ func TestSendReturnsTheAssignedMessageID(t *testing.T) {
 		"250 2.0.0 Ok":                          "",
 		"250 2.0.0 Ok: queued as <4F2A1>":       "",
 		"250-2.0.0 Ok\r\n250 <a.b-1@c.example>": "<a.b-1@c.example>",
+		// Callers store it, so only a short one of printable ASCII is one.
+		"250 Ok <a\x00b@x>":                             "",
+		"250 Ok <\xff\xfe@x>":                           "",
+		"250 Ok <\x1b[31m@x>":                           "",
+		"250 Ok <信@x>":                                  "",
+		"250 Ok <" + strings.Repeat("a", 251) + "@x>":   "<" + strings.Repeat("a", 251) + "@x>",
+		"250 Ok <" + strings.Repeat("a", 252) + "@x>":   "",
+		"250 Ok <" + strings.Repeat("a", 1<<20) + "@x>": "",
 	} {
 		server := smtptest.Start(t)
 		server.Fail(".", reply)

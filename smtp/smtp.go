@@ -422,12 +422,25 @@ func (p *Publisher) send(ctx context.Context, m Mail, messageID string) (string,
 	if err := c.Quit(); err != nil {
 		p.logger.DebugContext(ctx, "QUIT failed after the mail was accepted", slog.Any("error", err))
 	}
-	return assignedID.FindString(reply), nil
+	return assigned(reply), nil
 }
 
-// assignedID finds the Message-ID in a reply such as
-// "2.0.0 Ok <jZTWt0pQO4p2LG7B@shop.example>".
-var assignedID = regexp.MustCompile(`<[^<>\s@]+@[^<>\s@]+>`)
+// maxMessageID bounds the bytes of a Message-ID that a server names.
+const maxMessageID = 255
+
+// assignedID matches a Message-ID of printable ASCII.
+var assignedID = regexp.MustCompile(`<[!-;=?A-~]+@[!-;=?A-~]+>`)
+
+// assigned returns the Message-ID in a reply such as
+// "2.0.0 Ok <jZTWt0pQO4p2LG7B@shop.example>", and nothing when the reply has
+// none or one that is too long or not printable ASCII: callers store it.
+func assigned(reply string) string {
+	id := assignedID.FindString(reply)
+	if len(id) > maxMessageID {
+		return ""
+	}
+	return id
+}
 
 // data sends body with DATA and returns the server's reply to it, which the
 // Data method of net/smtp does not give.
