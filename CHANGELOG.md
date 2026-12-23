@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [smtp 0.4.0] - 2026-12-23
+
+Released as `smtp/v0.4.0`.
+
 ### Added
 
 - smtp: `Publisher.Send` sends one mail and returns the Message-ID that the server names in its reply, for servers that replace the mail's own, as Cloudflare Email Service does. The "mail sent" log line carries it as `message_id`, for `Publish` and `Handle` too.
