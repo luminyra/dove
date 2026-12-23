@@ -163,6 +163,9 @@ func (r *directReceiver) detachLocked() {
 	} else {
 		r.d.inboxes[r.info.Topic] = rs
 	}
+	if !slices.ContainsFunc(rs, func(o *directReceiver) bool { return o.info.Group == r.info.Group }) {
+		delete(r.d.turns, [2]string{r.info.Topic, r.info.Group})
+	}
 	close(r.ch)
 }
 

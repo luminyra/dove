@@ -9,6 +9,10 @@
 - nats: `NewStreamPublisher` returns a `Publisher` that creates its stream before the first publication when there is none, and again after a publication that found no stream, as when it was deleted. Timeouts and lost connections do not look the stream up. `EnsureStream` creates a stream that does not exist and leaves an existing one alone.
 - nats: `NewSubscriber` returns a `Source` that subscribes once its stream exists and again when its durable or stream was deleted, so its consumer neither needs the stream at the start nor stops with it. `SubscriberOptions.Connect` gives it a connection of its own, opened again after it was closed for good. `NewSubscription` is unchanged: its consumer still stops with `jetstream.ErrConsumerDeleted`.
 
+### Fixed
+
+- `Direct` forgets whose turn it is in a group when the group's last receiver detaches. Before, a program that opened inboxes with ever new names and a group kept one small entry for each until it exited.
+
 ## [nats 0.7.3] - 2026-12-22
 
 Released as `nats/v0.7.3`.
