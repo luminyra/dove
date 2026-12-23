@@ -648,7 +648,7 @@ func (r *Relay) cleanup(ctx context.Context) error {
 	if err := o.deleteBatches(ctx, o.table, "seq", "sent", now.Add(-r.cfg.Retention).UnixNano()); err != nil {
 		return err
 	}
-	return o.deleteBatches(ctx, o.table+"_dedup", "claim_key", "expires", now.UnixNano())
+	return o.deleteExpired(ctx, now.UnixNano())
 }
 
 // cleanupBatch bounds the rows that one cleanup statement deletes, so that
@@ -673,6 +673,102 @@ func (o *Outbox) deleteBatches(ctx context.Context, table, key, column string, l
 			return err
 		}
 	}
+}
+
+// expiredKeys bounds the keys of expired claims that deleteExpired holds in
+// memory at a time.
+var expiredKeys = 50_000
+
+// deleteExpired deletes the claims that expired by now. No index leads to
+// them, as one would slow down every claim for an hourly cleanup, so it reads
+// their keys in one pass over the table, without locks, and then deletes them
+// by primary key, a bounded number per transaction. It leaves a row that is
+// locked, by another replica's cleanup or by a handler claiming the key
+// again, to the next cleanup, so it neither waits for others nor deadlocks
+// with them.
+func (o *Outbox) deleteExpired(ctx context.Context, now int64) error {
+	for {
+		rows, err := o.db.QueryContext(ctx, o.bind("SELECT claim_key FROM "+o.table+"_dedup WHERE expires<=? LIMIT ?"), now, expiredKeys)
+		if err != nil {
+			return err
+		}
+		keys, err := readKeys(rows)
+		if err != nil {
+			return err
+		}
+		slices.Sort(keys)
+		deleted := 0
+		for chunk := range slices.Chunk(keys, cleanupBatch) {
+			n, err := o.deleteClaims(ctx, chunk, now)
+			if err != nil {
+				return err
+			}
+			deleted += n
+		}
+		// Without progress, others hold every row that was read.
+		if len(keys) < expiredKeys || deleted == 0 {
+			return nil
+		}
+	}
+}
+
+// deleteClaims deletes those of the claims that are still expired and that
+// nobody has locked, and returns their number.
+func (o *Outbox) deleteClaims(ctx context.Context, keys []string, now int64) (int, error) {
+	var opts *sql.TxOptions
+	if o.dialect != SQLite {
+		// MySQL's repeatable read would lock the gaps of keys that are gone.
+		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := o.db.BeginTx(ctx, opts)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	where, args := expiredAmong(keys, now)
+	if o.dialect != SQLite { // SQLite has one writer at a time, and no row locks.
+		// Not a subquery of the DELETE: MySQL merges it and then waits for
+		// the rows that SKIP LOCKED is to leave out.
+		rows, err := tx.QueryContext(ctx, o.bind("SELECT claim_key FROM "+o.table+"_dedup"+where+" ORDER BY claim_key FOR UPDATE SKIP LOCKED"), args...)
+		if err != nil {
+			return 0, err
+		}
+		if keys, err = readKeys(rows); err != nil || len(keys) == 0 {
+			return 0, err
+		}
+		where, args = expiredAmong(keys, now)
+	}
+	result, err := tx.ExecContext(ctx, o.bind("DELETE FROM "+o.table+"_dedup"+where), args...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), tx.Commit()
+}
+
+// expiredAmong returns the condition for the claims of keys that expired by
+// now, and its arguments.
+func expiredAmong(keys []string, now int64) (string, []any) {
+	args := make([]any, 0, len(keys)+1)
+	for _, key := range keys {
+		args = append(args, key)
+	}
+	return " WHERE claim_key IN (?" + strings.Repeat(",?", len(keys)-1) + ") AND expires<=?", append(args, now)
+}
+
+func readKeys(rows *sql.Rows) ([]string, error) {
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		keys = append(keys, key)
+	}
+	return keys, errors.Join(rows.Err(), rows.Close())
 }
 
 // scheduled returns the instant a scheduled run was due, or now outside one.

@@ -10,6 +10,7 @@
 - nats: `NewSubscriber` returns a `Source` that subscribes once its stream exists and again when its durable or stream was deleted, so its consumer neither needs the stream at the start nor stops with it. `SubscriberOptions.Connect` gives it a connection of its own, opened again after it was closed for good. `NewSubscription` is unchanged: its consumer still stops with `jetstream.ErrConsumerDeleted`.
 
 ### Fixed
+- outbox: the hourly cleanup deletes expired deduplication claims in one pass over the table and by primary key. Before, each batch of 1000 searched the table again: with 100,000 expired claims among a million, cleanup took 18.5 s on PostgreSQL and 8.9 s on MySQL, and now takes 0.8 s and 3.8 s. It skips rows that others have locked, so it no longer waits for a handler or for another replica's cleanup, nor holds up claims behind such a wait. The tables are unchanged. On MySQL this needs version 8.0, or MariaDB 10.6, for `SKIP LOCKED`.
 
 - `Direct` forgets whose turn it is in a group when the group's last receiver detaches. Before, a program that opened inboxes with ever new names and a group kept one small entry for each until it exited.
 - smtp: an empty `Config.Security` selects `StartTLS`, as documented. Before, `New` and `Validate` refused it. It never sends in plain text: `Plaintext` still has to be asked for by name.

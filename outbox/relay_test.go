@@ -421,6 +421,9 @@ func TestRelayEmptyLane(t *testing.T) {
 	if _, err := r.forwardLane(t.Context(), 0, 2); err == nil {
 		t.Fatal("missing message table")
 	}
+	if _, err := (&Outbox{db: o.db, table: o.table, dialect: Postgres}).deleteClaims(t.Context(), []string{"k"}, 1); err == nil {
+		t.Fatal("SQLite took a row lock")
+	}
 	if _, err := (&Outbox{db: o.db, table: o.table, dialect: Postgres}).Relay(dove.NewMemory(), RelayConfig{}).forwardLane(t.Context(), 0, 1); err == nil {
 		t.Fatal("read committed isolation accepted by SQLite")
 	}
