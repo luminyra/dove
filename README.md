@@ -191,27 +191,32 @@ app.Add(srv.Serve("relay", box.Relay(publisher, outbox.RelayConfig{})))
 ### Outlive the stream
 
 A service that consumes the events of another should start before that service
-has created its stream, and serve on when the stream is deleted.
-`nats.NewSubscriber` returns a source for this. It subscribes on the first
-`Fetch`, and again whenever its durable or stream was deleted; only `Close`
-ends it, so a consumer of it stops at `Shutdown` alone. The consumer waits its
-`Backoff`, at most 30 seconds, between tries, and logs each failure.
+has created its stream, and serve on when the stream is deleted. The consumer
+of `nats.NewConsumer` does both, and runs until its `Shutdown`:
 
 ```go
-subscriber, err := nats.NewSubscriber(
+charge, err := nats.NewConsumer(
     nats.Config{JS: js, Stream: "ORDERS"},
-    nats.Subscription{Topic: "orders.>", Group: "payments"},
-    nats.SubscriberOptions{Logger: logger},
+    nats.Subscription{Topic: "orders.paid", Group: "payments"},
+    chargeOrder, dove.ConsumerConfig{Concurrency: 4, Logger: logger},
 )
 if err != nil {
     return err
 }
-app.Add(srv.Serve("orders", dove.NewConsumer(subscriber, chargeOrder, dove.ConsumerConfig{
-    MaxAttempts: 100, // math.MaxInt32 for an event that must not be given up
-    Backoff:     resil.Retry{Delay: time.Second, MaxDelay: 5 * time.Minute, Jitter: 0.2},
-    Logger:      logger,
-})))
+app.Add(srv.Serve("orders", charge))
 ```
+
+A failing event is delivered again after a second, then ever later, up to five
+minutes apart, for as long as the stream keeps it, so an outage of the
+handler's database loses none. The handler marks an event that no retry can
+handle with `dove.Permanent`. `MaxAttempts` and `Backoff` change this, and with
+a `DeadLetter` publisher an event is given up after five attempts unless
+`MaxAttempts` says otherwise.
+
+Underneath is `nats.NewSubscriber`, a source for a consumer of your own. It
+subscribes on the first `Fetch`, and again whenever its durable or stream was
+deleted; only `Close` ends it. The consumer waits its `Backoff`, at most 30
+seconds, between tries, and logs each failure.
 
 `Config.Consumer` sets where a new durable starts. By default it is the
 beginning of the stream, also for a durable made again after its deletion;

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- nats: `NewConsumer` returns a `dove.Consumer` of a `Subscriber`, for a service that consumes the events of another: one call in place of `NewSubscriber`, `dove.NewConsumer` and the retry settings. Unless its `ConsumerConfig` says otherwise, it delivers a failing event again after a second, then up to five minutes apart, and never gives it up without a `DeadLetter` publisher to take it.
+
 ## [smtp 0.4.0] - 2026-12-23
 
 Released as `smtp/v0.4.0`.

@@ -2,6 +2,7 @@ package nats_test
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"time"
 
@@ -60,6 +61,42 @@ func ExampleNewStreamPublisher() {
 	})
 	if err := publisher.Publish(context.Background(), dove.Message{Topic: "orders.paid", Key: "42"}); err != nil {
 		log.Print(err)
+	}
+}
+
+// A service consumes the events of another. It starts before the stream
+// exists, and an event waits out an outage of what its handler needs.
+func ExampleNewConsumer() {
+	conn, err := nats.Connect(nats.Connection{URL: natsgo.DefaultURL}, nats.ConnectOptions{Name: "payments", Retry: true})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+	js, err := jetstream.New(conn)
+	if err != nil {
+		log.Fatal(err)
+	}
+	charge := func(_ context.Context, msg dove.Message) error {
+		var order struct{ ID string }
+		if err := json.Unmarshal(msg.Payload, &order); err != nil {
+			return dove.Permanent(err) // no retry can read it
+		}
+		log.Print("charge ", order.ID)
+		return nil
+	}
+	consumer, err := nats.NewConsumer(nats.Config{JS: js, Stream: "ORDERS"},
+		nats.Subscription{Topic: "orders.paid", Group: "payments"}, charge, dove.ConsumerConfig{Concurrency: 4})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Give it to srv.Serve, or start and shut it down like this.
+	if err := consumer.Start(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := consumer.Shutdown(ctx); err != nil {
+		log.Print(consumer.Close())
 	}
 }
 
