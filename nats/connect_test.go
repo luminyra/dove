@@ -24,7 +24,8 @@ func TestConnectRequiresURL(t *testing.T) {
 }
 
 func TestConnectHidesURL(t *testing.T) {
-	for _, url := range []string{"nats://me:SECRET%zz@nats:4222", "nats://me:SECRET@nats:port", "nats://ok:4222,nats://me:pa/SECRET@nats:x"} {
+	for _, url := range []string{"nats://me:SECRET%zz@nats:4222", "nats://me:SECRET@nats:port", "nats://ok:4222,nats://me:pa/SECRET@nats:x",
+		"SECRET", "whsec_SECRET+/=", "nats://ok:4222, SECRET"} {
 		for _, retry := range []bool{false, true} {
 			nc, err := Connect(Connection{URL: url}, ConnectOptions{Retry: retry})
 			if err == nil {
@@ -34,6 +35,14 @@ func TestConnectHidesURL(t *testing.T) {
 			if !strings.Contains(err.Error(), "malformed") || strings.Contains(err.Error(), "SECRET") {
 				t.Errorf("%s: %v", url, err)
 			}
+		}
+	}
+}
+
+func TestWord(t *testing.T) {
+	for _, urls := range []string{"nats://nats", "nats:4222", "tls://a,b:4222", "[::1]:4222", "nats://a:4222,"} {
+		if word(urls) {
+			t.Errorf("%s is refused", urls)
 		}
 	}
 }

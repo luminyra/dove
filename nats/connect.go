@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/url"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,8 +15,9 @@ import (
 // Connection is the configuration of a service's NATS connection, ready to
 // embed in a configuration struct read by conf.
 type Connection struct {
-	// URL is the NATS server URL, or several separated by commas. It is
-	// secret: it may hold a password or a token.
+	// URL is the NATS server URL, such as nats://host:4222, or several
+	// separated by commas. Each has a scheme or a port. It is secret: it may
+	// hold a password or a token.
 	URL string `toml:"url" env:"URL" default:"nats://127.0.0.1:4222" secret:"true"`
 	// CredsFile is a NATS credentials file (JWT and NKey seed).
 	CredsFile string `toml:"creds_file" env:"CREDS_FILE"`
@@ -47,11 +49,15 @@ type ConnectOptions struct {
 // why the first connection fails, at Warn, and the connection once it is up,
 // at Info. An error that comes again and again, as with each try while no
 // server answers or the credentials are refused, is logged every ten minutes
-// for each server and reason. No error quotes the URL. The caller closes the
-// connection.
+// for each server and reason. No error quotes the URL, and a server that has
+// neither a scheme nor a port, such as a password in the wrong place, is
+// refused. The caller closes the connection.
 func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	if c.URL == "" {
 		return nil, errors.New("dove/nats: connection URL is empty")
+	}
+	if word(c.URL) {
+		return nil, errMalformed
 	}
 	logger := o.Logger
 	if logger == nil {
@@ -107,9 +113,23 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	conn, err := natsgo.Connect(c.URL, opts...)
 	if _, ok := errors.AsType[*url.Error](err); ok {
 		// The parse error quotes the URL, password and all.
-		return nil, errors.New("dove/nats: connection URL is malformed: want nats://host:4222, or several separated by commas")
+		return nil, errMalformed
 	}
 	return conn, err
+}
+
+var errMalformed = errors.New("dove/nats: connection URL is malformed: want nats://host:4222, or several separated by commas")
+
+// word reports whether one of the servers in urls is a word alone, without
+// a scheme or a port. The client would take it for the name of a server, and
+// its errors would tell it, though it may be a password in the wrong place.
+func word(urls string) bool {
+	for server := range strings.SplitSeq(urls, ",") {
+		if server = strings.TrimSpace(server); server != "" && !strings.Contains(server, ":") {
+			return true
+		}
+	}
+	return false
 }
 
 // repeats tells which errors were logged of late, so that one that comes with
