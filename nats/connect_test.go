@@ -23,6 +23,21 @@ func TestConnectRequiresURL(t *testing.T) {
 	}
 }
 
+func TestConnectHidesURL(t *testing.T) {
+	for _, url := range []string{"nats://me:SECRET%zz@nats:4222", "nats://me:SECRET@nats:port", "nats://ok:4222,nats://me:pa/SECRET@nats:x"} {
+		for _, retry := range []bool{false, true} {
+			nc, err := Connect(Connection{URL: url}, ConnectOptions{Retry: retry})
+			if err == nil {
+				nc.Close()
+				t.Fatalf("Connect took %s", url)
+			}
+			if !strings.Contains(err.Error(), "malformed") || strings.Contains(err.Error(), "SECRET") {
+				t.Errorf("%s: %v", url, err)
+			}
+		}
+	}
+}
+
 func TestConnectWithoutServer(t *testing.T) {
 	// Port 1 refuses connections on loopback.
 	c := Connection{URL: "nats://127.0.0.1:1"}

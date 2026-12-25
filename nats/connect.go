@@ -3,6 +3,7 @@ package nats
 import (
 	"errors"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"sync"
 	"time"
@@ -13,8 +14,9 @@ import (
 // Connection is the configuration of a service's NATS connection, ready to
 // embed in a configuration struct read by conf.
 type Connection struct {
-	// URL is the NATS server URL, or several separated by commas.
-	URL string `toml:"url" env:"URL" default:"nats://127.0.0.1:4222"`
+	// URL is the NATS server URL, or several separated by commas. It is
+	// secret: it may hold a password or a token.
+	URL string `toml:"url" env:"URL" default:"nats://127.0.0.1:4222" secret:"true"`
 	// CredsFile is a NATS credentials file (JWT and NKey seed).
 	CredsFile string `toml:"creds_file" env:"CREDS_FILE"`
 }
@@ -45,7 +47,8 @@ type ConnectOptions struct {
 // why the first connection fails, at Warn, and the connection once it is up,
 // at Info. An error that comes again and again, as with each try while no
 // server answers or the credentials are refused, is logged every ten minutes
-// for each server and reason. The caller closes the connection.
+// for each server and reason. No error quotes the URL. The caller closes the
+// connection.
 func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	if c.URL == "" {
 		return nil, errors.New("dove/nats: connection URL is empty")
@@ -101,7 +104,12 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 		opts = append(opts, natsgo.UserCredentials(c.CredsFile))
 	}
 	opts = append(opts, o.Options...)
-	return natsgo.Connect(c.URL, opts...)
+	conn, err := natsgo.Connect(c.URL, opts...)
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		// The parse error quotes the URL, password and all.
+		return nil, errors.New("dove/nats: connection URL is malformed: want nats://host:4222, or several separated by commas")
+	}
+	return conn, err
 }
 
 // repeats tells which errors were logged of late, so that one that comes with

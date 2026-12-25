@@ -18,6 +18,7 @@
 
 - nats: `Connect` logs an error that comes with every attempt to connect once for each server, and as a reminder every ten minutes, in place of every two seconds. That holds before the first connection and while the server refuses the credentials later.
 - The integration tests fail without `NATS_URL`. They used to fall back to a server on this computer.
+- nats: `Connection.URL` is tagged as a secret, since it may hold a password: `conf.Redact` logs it as `***`. `Connect` says that a URL is malformed without quoting it.
 
 ### Removed
 
