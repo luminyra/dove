@@ -31,8 +31,8 @@ type pullServer struct {
 	mute atomic.Bool
 	// doubled counts the requests whose answer has more than one subscription.
 	doubled atomic.Int32
-	mu     sync.Mutex
-	sent   []string // SUBJECT BODY
+	mu      sync.Mutex
+	sent    []string // SUBJECT BODY
 }
 
 func newPullServer(t *testing.T, script func(string) []string) (*pullServer, *natsgo.Conn) {
