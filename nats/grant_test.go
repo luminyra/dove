@@ -27,6 +27,10 @@ type pullServer struct {
 	// script returns the answers to the pull of body: "404 No Messages" for a
 	// status, "" for silence, and "msg SEQ DELIVERED" for a message.
 	script func(body string) []string
+	// mute leaves acknowledgements without the answer that they are stored.
+	mute atomic.Bool
+	// doubled counts the requests whose answer has more than one subscription.
+	doubled atomic.Int32
 	mu     sync.Mutex
 	sent   []string // SUBJECT BODY
 }
@@ -82,13 +86,20 @@ func (s *pullServer) serve(conn net.Conn) {
 			if len(f) < 4 {
 				continue
 			}
-			sid := ""
+			sid, listening := "", 0
 			for prefix, id := range subs {
 				if strings.HasPrefix(f[2], prefix) {
 					sid = id
+					listening++
 				}
 			}
+			if listening > 1 {
+				s.doubled.Add(1) // A server sends to each of them.
+			}
 			if strings.HasPrefix(subject, "$JS.ACK.") {
+				if s.mute.Load() {
+					continue
+				}
 				fmt.Fprintf(conn, "MSG %s %s 0\r\n\r\n", f[2], sid)
 				continue
 			}
@@ -190,6 +201,9 @@ func TestGrantPullAndSettle(t *testing.T) {
 	if len(src.grant.rejected) != 0 {
 		t.Error("an acknowledged message is still counted")
 	}
+	if n := conn.NumSubscriptions(); n != 1 {
+		t.Fatalf("%d subscriptions after an acknowledgement, want that of its answer", n)
+	}
 	if err := ds[1].Nack(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -210,6 +224,9 @@ func TestGrantPullAndSettle(t *testing.T) {
 	// What came before the end of a pull is not lost with it.
 	if ds, err = src.Fetch(ctx, 200); err != nil || len(ds) != 1 {
 		t.Fatal(ds, err)
+	}
+	if n := s.doubled.Load(); n != 0 {
+		t.Errorf("the messages of %d pulls come twice", n)
 	}
 	if err := src.Close(); err != nil {
 		t.Fatal(err)
@@ -235,6 +252,50 @@ func TestGrantFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An acknowledgement counts once the server has it stored.
+func TestGrantAckWaitsForServer(t *testing.T) {
+	s, conn := newPullServer(t, func(string) []string { return []string{"msg 7 1"} })
+	src, err := NewGrantSource(conn, Grant{Stream: "SHOP", Consumer: "acme"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	ds, err := src.Fetch(t.Context(), 1)
+	if err != nil || len(ds) != 1 {
+		t.Fatal(ds, err)
+	}
+	s.mute.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := ds[0].Ack(ctx); err == nil {
+		t.Error("acknowledged, though the server did not say so")
+	}
+	s.published(t, "+ACK")
+}
+
+// Messages that had come when a Fetch is canceled go back at once.
+func TestGrantCanceledFetchReturnsMessages(t *testing.T) {
+	s, conn := newPullServer(t, func(string) []string { return []string{"msg 7 1"} }) // and no end of the pull
+	src, err := NewGrantSource(conn, Grant{Stream: "SHOP", Consumer: "acme"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		for conn.Stats().InMsgs == 0 && t.Context().Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	if ds, err := src.Fetch(ctx, 5); !errors.Is(err, context.Canceled) || len(ds) != 0 {
+		t.Fatal(ds, err)
+	}
+	s.published(t, "$JS.ACK.SHOP.acme.1.7.1.1766000000000000000.0 -NAK")
 }
 
 // While there is no connection no pull is made, not even for later: the server

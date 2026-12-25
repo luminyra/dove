@@ -133,7 +133,10 @@ func (g *grantPull) batch(ctx context.Context, limit int, wait bool) ([]jetstrea
 		patience = 2 * grantHeartbeat
 	}
 	body, _ := json.Marshal(req)
-	inbox := g.conn.NewRespInbox()
+	// One of NewRespInbox would match the subscription that the connection
+	// keeps for the answers to requests, such as those to acknowledgements, and
+	// the server would send every message twice.
+	inbox := g.conn.NewInbox()
 	sub, err := g.conn.SubscribeSync(inbox)
 	if err != nil {
 		return nil, err
