@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- nats: with `ConnectOptions.Retry`, `Connect` logs why the first connection fails, at Warn and again when the reason changes, and the connection once it is up, at Info. Before, a service that started without NATS said nothing about it.
+
 ## [nats 0.9.0] - 2026-12-24
 
 Released as `nats/v0.9.0`.

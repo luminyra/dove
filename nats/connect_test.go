@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -113,6 +114,58 @@ func TestConnectSurvivesRefusedCredentials(t *testing.T) {
 	wait("refusals", func() bool { return s.refused.Load() >= 4 })
 	s.refuse.Store(false)
 	wait("the reconnection", nc.IsConnected)
+}
+
+// lockedBuffer collects log lines written by the client's goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// With Retry a service starts before its server: the log says why there is
+// no connection, once per reason, and when there is one.
+func TestConnectRetryLogs(t *testing.T) {
+	s := newRefusingServer(t)
+	s.refuse.Store(true)
+	var log lockedBuffer
+	nc, err := Connect(Connection{URL: "nats://" + s.Addr().String()}, ConnectOptions{
+		Retry: true, Logger: slog.New(slog.NewTextHandler(&log, nil)),
+		Options: []natsgo.Option{natsgo.ReconnectWait(time.Millisecond), natsgo.ReconnectJitter(0, 0)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	wait := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !done(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s; log:\n%s", what, log.String())
+			}
+		}
+	}
+	wait("refusals", func() bool { return s.refused.Load() >= 5 })
+	wait("the failure in the log", func() bool { return strings.Contains(log.String(), "not connected to NATS yet") })
+	if out := log.String(); strings.Contains(out, "msg=\"connected to NATS\"") {
+		t.Fatalf("connected while refused:\n%s", out)
+	}
+	s.refuse.Store(false)
+	wait("the connection in the log", func() bool { return strings.Contains(log.String(), "msg=\"connected to NATS\"") })
+	if n := strings.Count(log.String(), "not connected to NATS yet"); n != 1 {
+		t.Fatalf("logged the same failure %d times:\n%s", n, log.String())
+	}
 }
 
 func TestConnectRefusedAtFirst(t *testing.T) {

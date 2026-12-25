@@ -172,6 +172,16 @@ service can put it in its conf configuration:
 conn, err := nats.Connect(cfg.NATS, nats.ConnectOptions{Name: "orders", Logger: logger})
 ```
 
+`ConnectOptions.Retry` lets the service start before NATS: `Connect` returns
+at once, keeps connecting in the background and logs why it is not connected
+yet and when it is. Publish through an outbox relay with
+`nats.NewStreamPublisher` and consume with `nats.NewConsumer`, both described
+below, and nothing else has to wait for the connection: the outbox keeps the
+events, and the subscription is made once there is a connection and a stream.
+Such a service needs no readiness check on NATS. A failed check would take it
+out of service discovery and stop the requests it can still answer; record the
+connection as a metric, as `oteldove.ObserveConnection` does.
+
 A service that owns the stream of its events publishes with
 `nats.NewStreamPublisher`, which creates the stream before the first
 publication when there is none of its name and leaves an existing one as its

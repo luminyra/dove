@@ -27,7 +27,8 @@ type ConnectOptions struct {
 	Logger *slog.Logger
 	// Retry keeps trying the first connection in the background instead of
 	// failing when no server answers, for a service that can start before
-	// NATS.
+	// NATS. Subscriber, NewConsumer and StreamPublisher work on such a
+	// connection: they subscribe and create their stream once it is up.
 	Retry bool
 	// Options are applied after Connect's own, so they may override them.
 	Options []natsgo.Option
@@ -37,8 +38,9 @@ type ConnectOptions struct {
 // it reconnects for as long as the connection is open, also while the server
 // refuses its credentials, as during a rotation, and logs
 // disconnections at Warn, reconnections at Info and asynchronous errors,
-// such as a slow consumer, at Warn with their subject. The caller closes the
-// connection.
+// such as a slow consumer, at Warn with their subject. With Retry it also logs
+// why the first connection fails, at Warn and again when the reason changes,
+// and the connection once it is up, at Info. The caller closes the connection.
 func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	if c.URL == "" {
 		return nil, errors.New("dove/nats: connection URL is empty")
@@ -73,6 +75,18 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	}
 	if o.Retry {
 		opts = append(opts, natsgo.RetryOnFailedConnect(true))
+		// The client calls its handlers one at a time, so they share these.
+		connected, reason := false, ""
+		opts = append(opts, natsgo.ConnectHandler(func(nc *natsgo.Conn) {
+			connected = true
+			logger.Info("connected to NATS", slog.String("server", nc.ConnectedUrlRedacted()))
+		}), natsgo.ReconnectErrHandler(func(_ *natsgo.Conn, err error) {
+			if connected || err == nil || err.Error() == reason {
+				return // a lost connection has been logged as such
+			}
+			reason = err.Error()
+			logger.Warn("not connected to NATS yet", slog.Any("error", err))
+		}))
 	}
 	if c.CredsFile != "" {
 		opts = append(opts, natsgo.UserCredentials(c.CredsFile))
