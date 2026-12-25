@@ -6,12 +6,16 @@
 
 - envelope: `Filter` returns the filter of some types of an app's events, or of every app's, such as `ward.events.*.user.>`. `HeadOf` reads what every body says: the type, the time, `data.appId` and `data.userId`.
 - The README states the contract that the events of every service keep, and the NATS permissions that let an app read its own alone, which a test proves against a server.
-- nats: with `ConnectOptions.Retry`, `Connect` logs why the first connection fails, at Warn and again when the reason changes, and the connection once it is up, at Info. Before, a service that started without NATS said nothing about it.
+- nats: with `ConnectOptions.Retry`, `Connect` logs why the first connection fails, at Warn, and the connection once it is up, at Info. Before, a service that started without NATS said nothing about it.
+- nats: a `Subscriber` warns when its stream takes no subject of the topic. JetStream makes a consumer with such a filter, too, and nothing ever arrives. An account without the permission for `$JS.API.STREAM.INFO.<stream>` goes without the warning, and NATS reports the refused request, which the connection logs once.
 
 ### Changed
 
 - envelope: `Subject` and `Subjects` write the app as one token of the subject, with any byte but letters, digits, `-` and `_` as `%XX`, and an event of no app with `_`. Before, the filter of the app `acme` also took the events of an app `acme.eu`, and an app named `*` or `>` stood for others. The subjects of apps without such characters stay the same.
 - envelope: `TypeOf` fails with `ErrMalformed` for a body without a type, which receivers used to drop in silence.
+
+- nats: `Connect` logs an error that comes with every attempt to connect once for each server, and as a reminder every ten minutes, in place of every two seconds. That holds before the first connection and while the server refuses the credentials later.
+- The integration tests fail without `NATS_URL`. They used to fall back to a server on this computer.
 
 ### Removed
 

@@ -3,6 +3,9 @@ package nats
 import (
 	"errors"
 	"log/slog"
+	"regexp"
+	"sync"
+	"time"
 
 	natsgo "github.com/nats-io/nats.go"
 )
@@ -39,8 +42,10 @@ type ConnectOptions struct {
 // refuses its credentials, as during a rotation, and logs
 // disconnections at Warn, reconnections at Info and asynchronous errors,
 // such as a slow consumer, at Warn with their subject. With Retry it also logs
-// why the first connection fails, at Warn and again when the reason changes,
-// and the connection once it is up, at Info. The caller closes the connection.
+// why the first connection fails, at Warn, and the connection once it is up,
+// at Info. An error that comes again and again, as with each try while no
+// server answers or the credentials are refused, is logged every ten minutes
+// for each server and reason. The caller closes the connection.
 func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	if c.URL == "" {
 		return nil, errors.New("dove/nats: connection URL is empty")
@@ -49,6 +54,7 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var again repeats
 	opts := []natsgo.Option{
 		natsgo.MaxReconnects(-1),
 		// By default the client closes the connection for good when a server
@@ -60,12 +66,15 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 			}
 		}),
 		natsgo.ReconnectHandler(func(nc *natsgo.Conn) {
+			again.forget()
 			logger.Info("reconnected to NATS", slog.String("server", nc.ConnectedUrlRedacted()))
 		}),
 		natsgo.ErrorHandler(func(_ *natsgo.Conn, sub *natsgo.Subscription, err error) {
 			attrs := []any{slog.Any("error", err)}
 			if sub != nil {
 				attrs = append(attrs, slog.String("subject", sub.Subject))
+			} else if again.logged(err) {
+				return
 			}
 			logger.Warn("NATS error", attrs...)
 		}),
@@ -75,16 +84,16 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	}
 	if o.Retry {
 		opts = append(opts, natsgo.RetryOnFailedConnect(true))
-		// The client calls its handlers one at a time, so they share these.
-		connected, reason := false, ""
+		// The client calls its handlers one at a time, so they share it.
+		connected := false
 		opts = append(opts, natsgo.ConnectHandler(func(nc *natsgo.Conn) {
 			connected = true
+			again.forget()
 			logger.Info("connected to NATS", slog.String("server", nc.ConnectedUrlRedacted()))
 		}), natsgo.ReconnectErrHandler(func(_ *natsgo.Conn, err error) {
-			if connected || err == nil || err.Error() == reason {
+			if connected || err == nil || again.logged(err) {
 				return // a lost connection has been logged as such
 			}
-			reason = err.Error()
 			logger.Warn("not connected to NATS yet", slog.Any("error", err))
 		}))
 	}
@@ -93,4 +102,44 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	}
 	opts = append(opts, o.Options...)
 	return natsgo.Connect(c.URL, opts...)
+}
+
+// repeats tells which errors were logged of late, so that one that comes with
+// every try does not fill the log.
+type repeats struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+const (
+	repeatEvery = 10 * time.Minute
+	maxRepeats  = 100
+)
+
+// from is the client's own address in an error of the net package, as in
+// "read tcp 127.0.0.1:52100->127.0.0.1:4222: connection reset by peer". Its
+// port is another one with every try.
+var from = regexp.MustCompile(`\S+:\d+->`)
+
+// logged reports whether an error like err was logged within repeatEvery, and
+// otherwise notes that it is now.
+func (r *repeats) logged(err error) bool {
+	reason, now := from.ReplaceAllString(err.Error(), ""), time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if at, ok := r.last[reason]; ok && now.Sub(at) < repeatEvery {
+		return true
+	}
+	if r.last == nil || len(r.last) >= maxRepeats {
+		r.last = make(map[string]time.Time)
+	}
+	r.last[reason] = now
+	return false
+}
+
+// forget has every error logged again: what comes next is another outage.
+func (r *repeats) forget() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	clear(r.last)
 }

@@ -127,6 +127,12 @@ with `natsgo.CustomInboxPrefix("_INBOX.acme")` in `ConnectOptions.Options`:
 with `_INBOX.>`, it would see what the server answers to other accounts. The
 [configuration that the tests use](nats/testdata/permissions.conf) is complete.
 
+A subscriber warns when its stream takes no subject of the topic, as with a
+typing error in either: JetStream makes such a consumer without complaint, and
+nothing ever arrives. An account without `$JS.API.STREAM.INFO.<stream>`, like
+the one above, goes without that warning. The connection's log then has one
+line on the refused request instead, which does no harm.
+
 A body that does not decode, or whose data does not fit its type, fails with
 `envelope.ErrMalformed`. A service's SDK gives each event to a function of its
 type, and a webhook receiver and a consumer share it: `dove.EventHandler`
@@ -212,7 +218,9 @@ conn, err := nats.Connect(cfg.NATS, nats.ConnectOptions{Name: "orders", Logger: 
 
 `ConnectOptions.Retry` lets the service start before NATS: `Connect` returns
 at once, keeps connecting in the background and logs why it is not connected
-yet and when it is. Publish through an outbox relay with
+yet and when it is. An error that repeats, from the same server, is logged
+again only every ten minutes, also when it is that the server refuses the
+credentials. Publish through an outbox relay with
 `nats.NewStreamPublisher` and consume with `nats.NewConsumer`, both described
 below, and nothing else has to wait for the connection: the outbox keeps the
 events, and the subscription is made once there is a connection and a stream.

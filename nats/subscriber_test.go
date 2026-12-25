@@ -84,6 +84,7 @@ func TestSubscriberSubscribesAgain(t *testing.T) {
 		held := fetch(t, s, 1)[0]
 		old := s.src.Load()
 
+		synctest.Wait() // for the look at the stream's subjects
 		first.err = jetstream.ErrConsumerDeleted
 		_, err = s.Fetch(t.Context(), 1)
 		survivable(t, err)
@@ -249,4 +250,35 @@ func (j *slowJS) Consumer(ctx context.Context, _, _ string) (jetstream.Consumer,
 	j.lookups.Add(1)
 	<-ctx.Done()
 	return nil, ctx.Err()
+}
+
+// JetStream makes a consumer of a topic that the stream does not take, and
+// nothing ever comes: the log says so.
+func TestSubscriberWarnsOfForeignSubjects(t *testing.T) {
+	for _, tc := range []struct {
+		config jetstream.StreamConfig
+		warn   bool
+	}{
+		{jetstream.StreamConfig{Subjects: []string{"ward.events.>"}}, false},
+		{jetstream.StreamConfig{Subjects: []string{"other", "ward.*.shop.user.deleted"}}, false},
+		{jetstream.StreamConfig{Subjects: []string{"ward.event.>", "ward.events.*.deleted"}}, true},
+		{jetstream.StreamConfig{Subjects: []string{"ward.events"}}, true},
+		{jetstream.StreamConfig{Mirror: &jetstream.StreamSource{Name: "A"}}, false},
+		{jetstream.StreamConfig{Sources: []*jetstream.StreamSource{{Name: "A"}}}, false},
+		{jetstream.StreamConfig{Subjects: []string{"a"}, SubjectTransform: &jetstream.SubjectTransformConfig{}}, false},
+	} {
+		js, cfg := fixture()
+		js.stream.cfg = tc.config
+		var log lockedBuffer
+		s, err := NewSubscriber(cfg, Subscription{Topic: "ward.events.*.*.deleted", Group: "bell"}, SubscriberOptions{Logger: slog.New(slog.NewTextHandler(&log, nil))})
+		requireOK(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		_, _ = s.Fetch(ctx, 1)
+		cancel()
+		s.checks.Wait()
+		requireOK(t, s.Close())
+		if out := log.String(); !strings.Contains(out, "subscribed") || strings.Contains(out, "nothing will arrive") != tc.warn {
+			t.Errorf("%+v:\n%s", tc.config, out)
+		}
+	}
 }
