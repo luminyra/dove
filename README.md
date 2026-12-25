@@ -148,6 +148,10 @@ events := shop.Events{AppID: "acme", OrderPaid: ship}
 consumer, err := nats.NewGrantConsumer(conn, nats.Grant{Stream: "SHOP_EVENTS", Consumer: "acme"}, events.Dove(), dove.ConsumerConfig{})
 ```
 
+After adding an account, restart NATS, or send it `HUP` twice: NATS 2.12 leaves
+out what a new account imports until it loads its configuration a second time.
+The consumer logs until then that the server answers nobody.
+
 Do not give the app more than that, and permissions in a shared account are not
 enough:
 
