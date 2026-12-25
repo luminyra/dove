@@ -39,6 +39,19 @@ func TestConnectHidesURL(t *testing.T) {
 	}
 }
 
+func TestCheckURL(t *testing.T) {
+	for _, url := range []string{"", "nats://nats", "nats:4222", "tls://a,b:4222", "nats://me:SECRET@a:4222, nats://b:4222", "ws://nats:80"} {
+		if err := CheckURL(url); err != nil {
+			t.Errorf("%s: %v", url, err)
+		}
+	}
+	for _, url := range []string{"nats", "SECRET", "nats://a:4222,SECRET", "nats://me:SECRET%zz@nats:4222", "nats://me:SECRET@nats:port", "ws://a,nats://b"} {
+		if err := CheckURL(url); err == nil || !strings.HasPrefix(err.Error(), "must be a URL") || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("%s: %v", url, err)
+		}
+	}
+}
+
 func TestWord(t *testing.T) {
 	for _, urls := range []string{"nats://nats", "nats:4222", "tls://a,b:4222", "[::1]:4222", "nats://a:4222,"} {
 		if word(urls) {

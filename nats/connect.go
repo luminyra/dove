@@ -2,7 +2,9 @@ package nats
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -57,7 +59,7 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 		return nil, errors.New("dove/nats: connection URL is empty")
 	}
 	if word(c.URL) {
-		return nil, errMalformed
+		return nil, malformed()
 	}
 	logger := o.Logger
 	if logger == nil {
@@ -113,12 +115,46 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	conn, err := natsgo.Connect(c.URL, opts...)
 	if _, ok := errors.AsType[*url.Error](err); ok {
 		// The parse error quotes the URL, password and all.
-		return nil, errMalformed
+		return nil, malformed()
 	}
 	return conn, err
 }
 
-var errMalformed = errors.New("dove/nats: connection URL is malformed: want nats://host:4222, or several separated by commas")
+func malformed() error { return fmt.Errorf("dove/nats: connection URL is malformed: %w", errURL) }
+
+var errURL = errors.New("must be a URL such as nats://host:4222, or several separated by commas")
+
+// CheckURL reports whether [Connect] can read url, as a configuration is
+// checked, and connects to nothing. An empty URL is fine: whether one is
+// required is for the service to say. The error does not quote the URL, which
+// may hold a password, and says what it must be, to follow the name of the
+// setting:
+//
+//	veto.Field("nats.url", cfg.NATS.URL, veto.Required, nats.CheckURL)
+func CheckURL(url string) error {
+	if url == "" {
+		return nil
+	}
+	conn, err := Connect(Connection{URL: url}, ConnectOptions{
+		Logger: slog.New(slog.DiscardHandler), Options: []natsgo.Option{natsgo.InProcessServer(offline{})},
+	})
+	if err == nil {
+		conn.Close()
+	}
+	if err == nil || errors.Is(err, errOffline) {
+		return nil
+	}
+	return errURL
+}
+
+// errOffline is what offline answers a client that dials.
+var errOffline = errors.New("offline")
+
+// offline stands in for the server, so that the client reads its URL as it
+// does to connect, and dials nothing.
+type offline struct{}
+
+func (offline) InProcessConn() (net.Conn, error) { return nil, errOffline }
 
 // word reports whether one of the servers in urls is a word alone, without
 // a scheme or a port. The client would take it for the name of a server, and
