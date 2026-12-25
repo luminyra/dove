@@ -150,7 +150,9 @@ consumer, err := nats.NewGrantConsumer(conn, nats.Grant{Stream: "SHOP_EVENTS", C
 
 After adding an account, restart NATS, or send it `HUP` twice: NATS 2.12 leaves
 out what a new account imports until it loads its configuration a second time.
-The consumer logs until then that the server answers nobody.
+The consumer logs until then that the server answers nobody. It also starts
+before NATS does, on a connection with `ConnectOptions.Retry`, and goes on after
+an outage: while there is no connection it logs so and asks for nothing.
 
 Do not give the app more than that, and permissions in a shared account are not
 enough:
@@ -167,6 +169,13 @@ A receiver compares `data.appId` with the app it serves, as
 `envelope.ForApp` and the `AppID` of a service's `Events` do. The
 [configuration that the tests use](nats/testdata/accounts.conf) also limits the
 app's user to the two subjects.
+
+A subscriber warns when its stream takes no subject of the topic, as with a
+typing error in either: JetStream makes such a consumer without complaint, and
+nothing ever arrives. An account without `$JS.API.STREAM.INFO.<stream>` goes
+without that warning. The connection's log then has one line on the refused
+request instead, which does no harm. A granted consumer has the filter that the
+operator gave it, and makes no such check.
 
 A body that does not decode, or whose data does not fit its type, fails with
 `envelope.ErrMalformed`. A service's SDK gives each event to a function of its
@@ -250,6 +259,18 @@ service can put it in its conf configuration:
 ```go
 conn, err := nats.Connect(cfg.NATS, nats.ConnectOptions{Name: "orders", Logger: logger})
 ```
+
+`ConnectOptions.Retry` lets the service start before NATS: `Connect` returns
+at once, keeps connecting in the background and logs why it is not connected
+yet and when it is. An error that repeats, from the same server, is logged
+again only every ten minutes, also when it is that the server refuses the
+credentials. Publish through an outbox relay with
+`nats.NewStreamPublisher` and consume with `nats.NewConsumer`, both described
+below, and nothing else has to wait for the connection: the outbox keeps the
+events, and the subscription is made once there is a connection and a stream.
+Such a service needs no readiness check on NATS. A failed check would take it
+out of service discovery and stop the requests it can still answer; record the
+connection as a metric, as `oteldove.ObserveConnection` does.
 
 A service that owns the stream of its events publishes with
 `nats.NewStreamPublisher`, which creates the stream before the first

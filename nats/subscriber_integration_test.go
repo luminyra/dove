@@ -4,7 +4,6 @@ package nats_test
 
 import (
 	"context"
-	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -108,7 +107,7 @@ func TestIntegrationNATSSubscriberReconnects(t *testing.T) {
 	var conns []*natsgo.Conn
 	own := nats.Config{Stream: cfg.Stream}
 	c, ids := consumed(t, own, "ownconn.jobs", func() (*natsgo.Conn, error) {
-		conn, err := nats.Connect(nats.Connection{URL: os.Getenv("NATS_URL")}, nats.ConnectOptions{Name: "own"})
+		conn, err := nats.Connect(nats.Connection{URL: integrationURL(t)}, nats.ConnectOptions{Name: "own"})
 		mu.Lock()
 		defer mu.Unlock()
 		conns = append(conns, conn)

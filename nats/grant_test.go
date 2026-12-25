@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,6 +234,56 @@ func TestGrantFailures(t *testing.T) {
 				t.Errorf("%d deliveries, %v", len(ds), err)
 			}
 		})
+	}
+}
+
+// While there is no connection no pull is made, not even for later: the server
+// would answer it when nobody listens.
+func TestGrantWithoutConnection(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	conn, err := Connect(Connection{URL: "nats://" + addr}, ConnectOptions{Retry: true, Logger: slog.New(slog.DiscardHandler),
+		Options: []natsgo.Option{natsgo.ReconnectWait(10 * time.Millisecond), natsgo.ReconnectJitter(0, 0)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	src, err := NewGrantSource(conn, Grant{Stream: "SHOP", Consumer: "acme"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	for range 3 {
+		if ds, err := src.Fetch(t.Context(), 1); !errors.Is(err, errAway) || resil.IsStop(err) || len(ds) != 0 {
+			t.Fatalf("%d deliveries, %v", len(ds), err)
+		}
+	}
+	if l, err = net.Listen("tcp", addr); err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var pulls atomic.Int32
+	s := &pullServer{Listener: l, script: func(string) []string { pulls.Add(1); return []string{"msg 1 1"} }}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go s.serve(c)
+		}
+	}()
+	for deadline := time.Now().Add(10 * time.Second); !conn.IsConnected(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no connection")
+		}
+	}
+	if ds, err := src.Fetch(t.Context(), 1); err != nil || len(ds) != 1 || pulls.Load() != 1 {
+		t.Errorf("%d deliveries after %d pulls, %v", len(ds), pulls.Load(), err)
 	}
 }
 

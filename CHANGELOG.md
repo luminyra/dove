@@ -8,11 +8,16 @@
 - The README states the contract that the events of every service keep, and how an app gets its own events alone: an account of its own at NATS, that imports one consumer. A test proves it against a server.
 - nats: `NewGrantConsumer` and `NewGrantSource` read a consumer that the operator of a NATS server made for an app, a `Grant`. They need the right to pull from it and to acknowledge, and no other: they never look at a consumer or a stream, or make one. `Grant.APIPrefix` says where the app's account has the import, `$JS.grant.API` by default.
 - envelope: `ForApp` checks that a body is of the app that a receiver serves.
+- nats: with `ConnectOptions.Retry`, `Connect` logs why the first connection fails, at Warn, and the connection once it is up, at Info. Before, a service that started without NATS said nothing about it.
+- nats: a `Subscriber` warns when its stream takes no subject of the topic. JetStream makes a consumer with such a filter, too, and nothing ever arrives. An account without the permission for `$JS.API.STREAM.INFO.<stream>` goes without the warning, and NATS reports the refused request, which the connection logs once.
 
 ### Changed
 
 - envelope: `Subject` and `Subjects` write the app as one token of the subject, with any byte but letters, digits, `-` and `_` as `%XX`, and an event of no app with `_`. Before, the filter of the app `acme` also took the events of an app `acme.eu`, and an app named `*` or `>` stood for others. The subjects of apps without such characters stay the same.
 - envelope: `TypeOf` fails with `ErrMalformed` for a body without a type, which receivers used to drop in silence.
+
+- nats: `Connect` logs an error that comes with every attempt to connect once for each server, and as a reminder every ten minutes, in place of every two seconds. That holds before the first connection and while the server refuses the credentials later.
+- The integration tests fail without `NATS_URL`. They used to fall back to a server on this computer.
 
 ### Removed
 

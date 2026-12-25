@@ -46,7 +46,8 @@ type Grant struct {
 
 // NewGrantSource returns a source of the messages that the consumer of g
 // delivers over conn, which the caller owns. It asks the server for nothing
-// before the first Fetch.
+// before the first Fetch, and conn may be one that is not up yet, as of
+// ConnectOptions.Retry.
 //
 // Like a Subscriber it outlives its consumer: while the consumer or its stream
 // is missing, the account lacks the import or NATS is away, Fetch fails, which
@@ -111,11 +112,19 @@ const (
 	grantHeartbeat = 5 * time.Second
 )
 
-var errNoGrant = errors.New("dove/nats: no answer from the granted consumer: it does not exist, the account does not import it, or NATS is away")
+var (
+	errNoGrant = errors.New("dove/nats: no answer from the granted consumer: it does not exist, the account does not import it, or NATS is away")
+	errAway    = errors.New("dove/nats: not connected to NATS")
+)
 
 // batch returns the messages there are, up to limit, and with wait set, the
 // first that comes within grantExpires.
 func (g *grantPull) batch(ctx context.Context, limit int, wait bool) ([]jetstream.Msg, error) {
+	if !g.conn.IsConnected() && !g.conn.IsClosed() {
+		// The client would keep the pull and send it once it is connected,
+		// when nobody waits for its messages any more.
+		return nil, errAway
+	}
 	limit = min(limit, maxGrantBatch)
 	req := map[string]any{"batch": limit, "no_wait": true}
 	patience := unanswered

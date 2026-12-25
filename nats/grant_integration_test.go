@@ -165,6 +165,17 @@ func TestIntegrationNATSGrant(t *testing.T) {
 			t.Fatal("no", want, "among", got)
 		}
 	}
+	// The server goes away for a while under a running consumer.
+	for _, args := range [][]string{{"stop", "-t", "5"}, {"start"}} {
+		if out, err := exec.Command("docker", append(args, os.Getenv("NATS_ACCOUNTS_CONTAINER"))...).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", args[0], err, out)
+		}
+		if args[0] == "stop" {
+			time.Sleep(3 * time.Second)
+		}
+	}
+	publish("outage", "acme")
+	handled(t, ids, "outage")
 	shutdownWithin(t, c, 10*time.Second)
 	if len(ids) != 0 || got["three"] != 1 || got["last"] != 1 {
 		t.Fatal(got, "and", len(ids), "more")
