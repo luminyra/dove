@@ -113,19 +113,56 @@ of no app has `_` in that place. `Subjects(prefix, "acme")` is
 
 ### Let an app read its own events alone
 
-On JetStream, a permission to subscribe to `shop.events.acme.>` is not what
-counts: the server delivers whatever a consumer filters to an inbox. Give the
-app's account the permission to publish on these, with `acme` as the name of
-its durable, and no wider one:
+Give the app a NATS account of its own, and make its consumer for it. The app
+imports two subjects of the platform's account, to take what that consumer
+filters and to acknowledge it, and nothing else:
 
-- `$JS.API.CONSUMER.CREATE.<stream>.acme.shop.events.acme.>`, which names the filter. Without a filter at its end, `$JS.API.CONSUMER.CREATE.<stream>.acme` would let it read every app's events;
-- `$JS.API.CONSUMER.INFO.<stream>.acme`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.acme` and `$JS.ACK.<stream>.acme.>`;
-- `$JS.API.STREAM.INFO.KV_<bucket>` and `$JS.API.DIRECT.GET.KV_<bucket>.>`, where dove counts rejected deliveries. The bucket is `DOVE_META_` and the first 16 hexadecimal digits of the SHA-256 of the length of the stream's name, a colon and the name, such as `11:WARD_EVENTS`.
+```
+accounts {
+  PLATFORM {
+    jetstream: enabled
+    users: [ ... ]
+    exports: [
+      { service: "$JS.API.CONSUMER.MSG.NEXT.SHOP_EVENTS.acme", response_type: stream, accounts: [ACME] }
+      { service: "$JS.ACK.SHOP_EVENTS.acme.>", accounts: [ACME] }
+    ]
+  }
+  ACME {
+    limits: { max_connections: 4, max_subscriptions: 100, max_payload: 4KB }
+    users: [ ... ]
+    imports: [
+      { service: { account: PLATFORM, subject: "$JS.API.CONSUMER.MSG.NEXT.SHOP_EVENTS.acme" }, to: "$JS.grant.API.CONSUMER.MSG.NEXT.SHOP_EVENTS.acme" }
+      { service: { account: PLATFORM, subject: "$JS.ACK.SHOP_EVENTS.acme.>" } }
+    ]
+  }
+}
+```
 
-Let it subscribe to an inbox of its own, such as `_INBOX.acme.>`, which it sets
-with `natsgo.CustomInboxPrefix("_INBOX.acme")` in `ConnectOptions.Options`:
-with `_INBOX.>`, it would see what the server answers to other accounts. The
-[configuration that the tests use](nats/testdata/permissions.conf) is complete.
+The operator makes the durable `acme` on `SHOP_EVENTS` with the filter
+`envelope.Subjects("shop.events", "acme")`, explicit acknowledgement and a
+`MaxRequestBatch` of 64 or more. The app then needs a connection and the two
+names:
+
+```go
+events := shop.Events{AppID: "acme", OrderPaid: ship}
+consumer, err := nats.NewGrantConsumer(conn, nats.Grant{Stream: "SHOP_EVENTS", Consumer: "acme"}, events.Dove(), dove.ConsumerConfig{})
+```
+
+Do not give the app more than that, and permissions in a shared account are not
+enough:
+
+- NATS does not check the reply subject of a request against permissions, only against the account. In the platform's account, an app that pulls with the reply `shop.events.other.order.paid` writes to another app's events, and with one of its own it fills the stream.
+- Whoever may create a consumer says where the server delivers to, which may be any subject of the platform's account that somebody listens to.
+- A request for information about a consumer or a stream waits in a queue that every account shares.
+
+NATS has no rate limit. An app that sends requests as fast as it can, on one
+connection or more, still takes the server's time from everyone. An app that is
+not trusted that far belongs on a server of its own, or gets a webhook.
+
+A receiver compares `data.appId` with the app it serves, as
+`envelope.ForApp` and the `AppID` of a service's `Events` do. The
+[configuration that the tests use](nats/testdata/accounts.conf) also limits the
+app's user to the two subjects.
 
 A body that does not decode, or whose data does not fit its type, fails with
 `envelope.ErrMalformed`. A service's SDK gives each event to a function of its

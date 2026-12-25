@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 kind=${1:?specify nats}
 container=
 restarted=
-permissions=
-trap 'for c in $container $restarted $permissions; do docker rm -fv "$c" >/dev/null; done' EXIT
+accounts=
+trap 'for c in $container $restarted $accounts; do docker rm -fv "$c" >/dev/null; done' EXIT
 case "$kind" in
     nats)
         image=nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6
@@ -14,9 +14,9 @@ case "$kind" in
         # The restart test stops and starts this one, so it has no --rm.
         restarted=$(docker run -d -p 127.0.0.1::4222 "$image" -js)
         export NATS_RESTART_CONTAINER="$restarted"
-        # The permissions test restarts this one, too.
-        permissions=$(docker run -d -p 127.0.0.1::4222 -v "$PWD/nats/testdata:/config:ro" "$image" -c /config/permissions.conf)
-        export NATS_PERMISSIONS_CONTAINER="$permissions"
+        # The accounts test restarts this one, too.
+        accounts=$(docker run -d -p 127.0.0.1::4222 -v "$PWD/nats/testdata:/config:ro" "$image" -c /config/accounts.conf)
+        export NATS_ACCOUNTS_CONTAINER="$accounts"
         host=$(docker port "$container" 4222/tcp)
         monitor=$(docker port "$container" 8222/tcp)
         export NATS_URL="nats://$host"

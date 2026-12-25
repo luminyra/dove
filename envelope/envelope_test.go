@@ -117,6 +117,20 @@ func TestHeadOf(t *testing.T) {
 	}
 }
 
+func TestForApp(t *testing.T) {
+	body := []byte(`{"type":"a.b","data":{"appId":"shop"}}`)
+	for app, ok := range map[string]bool{"shop": true, "": true, "other": false} {
+		if err := envelope.ForApp(body, app); (err == nil) != ok || err != nil && !errors.Is(err, envelope.ErrMalformed) {
+			t.Errorf("for %q: %v", app, err)
+		}
+	}
+	for _, bad := range []string{`{"type":"a.b","data":{}}`, `nope`} {
+		if err := envelope.ForApp([]byte(bad), "shop"); !errors.Is(err, envelope.ErrMalformed) {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+}
+
 func TestDeliver(t *testing.T) {
 	type data struct{ N int }
 	body := []byte(`{"type":"a.b","data":{"N":7}}`)
