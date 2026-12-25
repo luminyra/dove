@@ -71,6 +71,11 @@ type Config struct {
 	// host name, or localhost when it has none. Servers that check it want
 	// a name that resolves to the sending address.
 	LocalName string `toml:"local_name" json:"local_name" env:"LOCAL_NAME" usage:"host name sent in EHLO; empty uses the machine's"`
+	// Dial opens the connection to Addr. Set it in code where others choose
+	// the mail server, such as to the DialContext of a Guard of
+	// github.com/luminyra/trans/client, which refuses internal addresses. Nil
+	// dials with a net.Dialer.
+	Dial func(ctx context.Context, network, address string) (net.Conn, error) `toml:"-" json:"-"`
 }
 
 // Validate reports every malformed setting. A missing address or sender is
@@ -178,6 +183,9 @@ func New(cfg Config, logger *slog.Logger, middleware ...dove.Middleware) (*Publi
 	from, _ := mail.ParseAddress(cfg.From)
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
+	}
+	if cfg.Dial == nil {
+		cfg.Dial = (&net.Dialer{}).DialContext
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -370,7 +378,7 @@ func (p *Publisher) send(ctx context.Context, m Mail, messageID string) (string,
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", p.cfg.Addr)
+	conn, err := p.cfg.Dial(ctx, "tcp", p.cfg.Addr)
 	if err != nil {
 		return "", &stageError{stageConnect, err}
 	}

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/mail"
 	"net/textproto"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -594,5 +595,34 @@ func TestRetryMessageID(t *testing.T) {
 	m := server.Messages()
 	if m[0].MessageID == "" || m[0].MessageID != m[1].MessageID || m[0].MessageID == m[2].MessageID || m[3].MessageID == m[4].MessageID {
 		t.Error("unstable Message-ID")
+	}
+}
+
+func TestDial(t *testing.T) {
+	server := smtptest.Start(t)
+	blocked := errors.New("blocked")
+	var asked []string
+	refuse := true
+	p, err := New(Config{Addr: "mail.example.com:25", Security: Plaintext, From: "shop@example.com",
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			asked = append(asked, network+" "+address)
+			if refuse {
+				return nil, blocked
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, server.Addr)
+		}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mail := Mail{To: "ada@example.com", Subject: "Hello", Text: "Hi"}
+	if _, err := p.Send(t.Context(), "m-1", mail); !errors.Is(err, blocked) {
+		t.Errorf("a refused address: %v", err)
+	}
+	refuse = false
+	if _, err := p.Send(t.Context(), "m-1", mail); err != nil {
+		t.Error(err)
+	}
+	if want := []string{"tcp mail.example.com:25", "tcp mail.example.com:25"}; !slices.Equal(asked, want) {
+		t.Errorf("dialled %q, want %q", asked, want)
 	}
 }

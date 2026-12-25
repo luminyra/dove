@@ -4,6 +4,7 @@
 
 ### Added
 
+- smtp: `Config.Dial` opens the connection to the mail server, for a service whose users choose that server: with the `DialContext` of trans's `client.Guard` it reaches no internal address.
 - envelope: `Filter` returns the filter of some types of an app's events, or of every app's, such as `ward.events.*.user.>`. `HeadOf` reads what every body says: the type, the time, `data.appId` and `data.userId`.
 - The README states the contract that the events of every service keep, and how an app gets its own events alone: an account of its own at NATS, that imports one consumer. A test proves it against a server.
 - nats: `NewGrantConsumer` and `NewGrantSource` read a consumer that the operator of a NATS server made for an app, a `Grant`. They need the right to pull from it and to acknowledge, and no other: they never look at a consumer or a stream, or make one. `Grant.APIPrefix` says where the app's account has the import, `$JS.grant.API` by default.
