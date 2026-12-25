@@ -51,8 +51,10 @@ const (
 // Source pulls messages from durable JetStream consumers. Close releases its
 // local receipts and partition claims while retaining server-side offsets.
 type Source struct {
-	cfg          Config
-	consumers    []jetstream.Consumer
+	cfg       Config
+	consumers []jetstream.Consumer
+	// grant, when set, stands in for consumers, meta and leases.
+	grant        *grantPull
 	meta, leases jetstream.KeyValue
 	metaMu       sync.Mutex
 	// metaAbsent is when the metadata bucket was last found missing; a
@@ -403,6 +405,9 @@ func fatal(err error) bool {
 }
 
 func (s *Source) pullBatch(ctx context.Context, part, limit int, wait bool) ([]dove.Delivery, error) {
+	if s.grant != nil {
+		return s.pullGrant(ctx, limit, wait)
+	}
 	var rev uint64
 	var err error
 	lease := token(s.cfg.Group, s.cfg.Topic, strconv.Itoa(part))
@@ -537,7 +542,9 @@ func (s *Source) delivery(ctx context.Context, msg jetstream.Msg, lease string, 
 		return nil, err
 	}
 	d := &delivery{src: s, raw: msg, info: info, lease: lease, revision: rev, metaKey: token(s.cfg.Group, s.cfg.Topic, strconv.FormatUint(info.Sequence.Stream, 10), info.Timestamp.UTC().Format(time.RFC3339Nano))}
-	if info.NumDelivered > 1 {
+	if s.grant != nil {
+		s.countGrant(d, retry)
+	} else if info.NumDelivered > 1 {
 		meta, err := s.metadata(ctx, false)
 		if err != nil {
 			return nil, err
@@ -768,8 +775,13 @@ func (d *delivery) settle(ctx context.Context, op settlement, delay time.Duratio
 		if err := d.raw.DoubleAck(ctx); err != nil {
 			return err
 		}
+		if s.grant != nil {
+			s.countGrant(d, op)
+		}
 	} else {
-		if op == reject {
+		if op == reject && s.grant != nil {
+			s.countGrant(d, op)
+		} else if op == reject {
 			data, _ := json.Marshal(retryMetadata{Rejected: d.meta.Rejected + 1})
 			meta, err := s.metadata(ctx, true)
 			if err != nil {

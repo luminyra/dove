@@ -176,6 +176,21 @@ func Decode[D any](id string, body []byte) (Message[D], error) {
 	return m, nil
 }
 
+// ForApp fails with an error matching ErrMalformed unless body is an event of
+// app, by its data.appId. An empty app takes the events of every app. A
+// receiver that serves one app checks its events so, whatever kept those of
+// others from it.
+func ForApp(body []byte, app string) error {
+	if app == "" {
+		return nil
+	}
+	h, err := HeadOf(body)
+	if err == nil && h.AppID != app {
+		err = fmt.Errorf("%w: %s is of the app %q, not of %q", ErrMalformed, h.Type, h.AppID, app)
+	}
+	return err
+}
+
 // Deliver decodes body, the event whose ID is id, and gives it to handle,
 // whose error it returns as it is. A nil handle drops the event undecoded.
 func Deliver[D any](ctx context.Context, id string, body []byte, handle func(context.Context, Message[D]) error) error {
