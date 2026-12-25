@@ -256,21 +256,28 @@ func (j *slowJS) Consumer(ctx context.Context, _, _ string) (jetstream.Consumer,
 // nothing ever comes: the log says so.
 func TestSubscriberWarnsOfForeignSubjects(t *testing.T) {
 	for _, tc := range []struct {
-		config jetstream.StreamConfig
-		warn   bool
+		config     jetstream.StreamConfig
+		warn       bool
+		partitions int
 	}{
-		{jetstream.StreamConfig{Subjects: []string{"ward.events.>"}}, false},
-		{jetstream.StreamConfig{Subjects: []string{"other", "ward.*.shop.user.deleted"}}, false},
-		{jetstream.StreamConfig{Subjects: []string{"ward.event.>", "ward.events.*.deleted"}}, true},
-		{jetstream.StreamConfig{Subjects: []string{"ward.events"}}, true},
-		{jetstream.StreamConfig{Mirror: &jetstream.StreamSource{Name: "A"}}, false},
-		{jetstream.StreamConfig{Sources: []*jetstream.StreamSource{{Name: "A"}}}, false},
-		{jetstream.StreamConfig{Subjects: []string{"a"}, SubjectTransform: &jetstream.SubjectTransformConfig{}}, false},
+		{jetstream.StreamConfig{Subjects: []string{"ward.events.>"}}, false, 0},
+		{jetstream.StreamConfig{Subjects: []string{"other", "ward.*.shop.user.deleted"}}, false, 0},
+		{jetstream.StreamConfig{Subjects: []string{"ward.event.>", "ward.events.*.deleted"}}, true, 0},
+		{jetstream.StreamConfig{Subjects: []string{"ward.events"}}, true, 0},
+		// Partitions are subjects below the topic.
+		{jetstream.StreamConfig{Subjects: []string{"orders.>"}}, false, 2},
+		{jetstream.StreamConfig{Mirror: &jetstream.StreamSource{Name: "A"}}, false, 0},
+		{jetstream.StreamConfig{Sources: []*jetstream.StreamSource{{Name: "A"}}}, false, 0},
+		{jetstream.StreamConfig{Subjects: []string{"a"}, SubjectTransform: &jetstream.SubjectTransformConfig{}}, false, 0},
 	} {
 		js, cfg := fixture()
 		js.stream.cfg = tc.config
+		sub := Subscription{Topic: "ward.events.*.*.deleted", Group: "bell"}
+		if cfg.Partitions = tc.partitions; tc.partitions > 0 {
+			sub.Topic = "orders"
+		}
 		var log lockedBuffer
-		s, err := NewSubscriber(cfg, Subscription{Topic: "ward.events.*.*.deleted", Group: "bell"}, SubscriberOptions{Logger: slog.New(slog.NewTextHandler(&log, nil))})
+		s, err := NewSubscriber(cfg, sub, SubscriberOptions{Logger: slog.New(slog.NewTextHandler(&log, nil))})
 		requireOK(t, err)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 		_, _ = s.Fetch(ctx, 1)

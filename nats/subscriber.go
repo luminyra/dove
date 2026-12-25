@@ -154,8 +154,10 @@ func (s *Subscriber) subscribe(ctx context.Context) (*Source, error) {
 	}
 	s.src.Store(src)
 	s.opts.Logger.InfoContext(ctx, "subscribed", "stream", s.cfg.Stream, "topic", s.cfg.Topic, "group", s.cfg.Group)
-	js := s.cfg.JS // which another connection replaces
-	s.checks.Go(func() { s.checkSubjects(js) })
+	if s.cfg.Partitions == 0 { // the source has checked the subjects of partitions.
+		js := s.cfg.JS // which another connection replaces
+		s.checks.Go(func() { s.checkSubjects(js) })
+	}
 	return src, nil
 }
 
