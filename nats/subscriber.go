@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -55,6 +56,7 @@ type Subscriber struct {
 	retired []*Source
 	ctx     context.Context
 	stop    context.CancelCauseFunc
+	checks  sync.WaitGroup
 	close   func() error
 }
 
@@ -152,7 +154,42 @@ func (s *Subscriber) subscribe(ctx context.Context) (*Source, error) {
 	}
 	s.src.Store(src)
 	s.opts.Logger.InfoContext(ctx, "subscribed", "stream", s.cfg.Stream, "topic", s.cfg.Topic, "group", s.cfg.Group)
+	if s.cfg.Partitions == 0 { // the source has checked the subjects of partitions.
+		js := s.cfg.JS // which another connection replaces
+		s.checks.Go(func() { s.checkSubjects(js) })
+	}
 	return src, nil
+}
+
+// checkSubjects warns when the stream takes no subject of the topic. JetStream
+// makes a consumer with such a filter, too, and nothing ever comes of it. An
+// account that may not look at the stream goes without the warning.
+func (s *Subscriber) checkSubjects(js jetstream.JetStream) {
+	stream, err := js.Stream(s.ctx, s.cfg.Stream)
+	if err != nil {
+		return
+	}
+	cfg := stream.CachedInfo().Config
+	if cfg.Mirror != nil || len(cfg.Sources) > 0 || cfg.SubjectTransform != nil ||
+		slices.ContainsFunc(cfg.Subjects, func(subject string) bool { return overlap(subject, s.cfg.Topic) }) {
+		return // or its subjects do not tell what it holds.
+	}
+	s.opts.Logger.WarnContext(s.ctx, "the stream takes no subject of the topic, so nothing will arrive",
+		"stream", s.cfg.Stream, "subjects", cfg.Subjects, "topic", s.cfg.Topic, "group", s.cfg.Group)
+}
+
+// overlap reports whether some subject matches both filters.
+func overlap(a, b string) bool {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := range min(len(as), len(bs)) {
+		if as[i] == ">" || bs[i] == ">" {
+			return true
+		}
+		if as[i] != bs[i] && as[i] != "*" && bs[i] != "*" {
+			return false
+		}
+	}
+	return len(as) == len(bs)
 }
 
 // ended keeps the text of err alone, since a consumer would stop on the marks
@@ -184,6 +221,7 @@ func (s *Subscriber) shutdown() error {
 	s.stop(io.ErrClosedPipe)
 	s.fetching <- struct{}{}
 	defer func() { <-s.fetching }()
+	s.checks.Wait()
 	// What the retired sources still hold went with their durable.
 	for _, src := range s.retired {
 		_ = src.Close()

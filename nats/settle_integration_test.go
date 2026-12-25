@@ -18,7 +18,11 @@ type failedAck struct{ jetstream.Msg }
 func (failedAck) DoubleAck(context.Context) error { return fail }
 
 func TestIntegrationFailedAckRedelivery(t *testing.T) {
-	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
+	url := os.Getenv("NATS_URL")
+	if url == "" {
+		t.Fatal("NATS_URL is not set; run make integration-nats")
+	}
+	conn, err := natsgo.Connect(url)
 	requireOK(t, err)
 	defer conn.Close()
 	js, err := jetstream.New(conn)

@@ -25,7 +25,7 @@ import (
 func TestIntegrationNATSRedeliveryAndDeadLetter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
+	conn, err := natsgo.Connect(integrationURL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ const clockSkew = 250 * time.Millisecond
 
 func integrationStream(t *testing.T, name string, subjects []string) nats.Config {
 	t.Helper()
-	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
+	conn, err := natsgo.Connect(integrationURL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +309,7 @@ func TestIntegrationNATSReplicaDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	crashed, err := natsgo.Connect(os.Getenv("NATS_URL"), natsgo.NoReconnect())
+	crashed, err := natsgo.Connect(integrationURL(t), natsgo.NoReconnect())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +480,7 @@ func TestIntegrationNATSLegacyScheduleDelivered(t *testing.T) {
 // limit markers, so that instances of this and earlier releases can update
 // it in turn during an upgrade.
 func TestIntegrationNATSMetaBucketTTL(t *testing.T) {
-	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
+	conn, err := natsgo.Connect(integrationURL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,9 +638,20 @@ func TestIntegrationNATSRequestAcrossConnections(t *testing.T) {
 	}
 }
 
+// integrationURL returns the address of the disposable server. There is no
+// default: an empty address would be that of a server on this computer.
+func integrationURL(t *testing.T) string {
+	t.Helper()
+	url := os.Getenv("NATS_URL")
+	if url == "" {
+		t.Fatal("NATS_URL is not set; run make integration-nats")
+	}
+	return url
+}
+
 func integrationConn(t *testing.T) *natsgo.Conn {
 	t.Helper()
-	conn, err := natsgo.Connect(os.Getenv("NATS_URL"))
+	conn, err := natsgo.Connect(integrationURL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
