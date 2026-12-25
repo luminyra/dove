@@ -41,6 +41,18 @@ func TestSubjects(t *testing.T) {
 		{envelope.Subject("till.events", "shop", "payment.succeeded"), "till.events.shop.payment.succeeded"},
 		{envelope.Subjects("bell.events", "shop"), "bell.events.shop.>"},
 		{envelope.Subjects("ward.events", ""), "ward.events.>"},
+		{envelope.Subject("ward.events", "0193a4c2-7d1e-7c3a-9b1f-2a3b4c5d6e7f", "user.deleted"), "ward.events.0193a4c2-7d1e-7c3a-9b1f-2a3b4c5d6e7f.user.deleted"},
+		{envelope.Subject("s", "", "a.b"), "s._.a.b"},
+		{envelope.Subject("s", "_", "a.b"), "s.%5F.a.b"},
+		{envelope.Subject("s", "a_-", "a.b"), "s.a_-.a.b"},
+		{envelope.Subject("s", "acme.eu", "a.b"), "s.acme%2Eeu.a.b"},
+		{envelope.Subject("s", "acme%2Eeu", "a.b"), "s.acme%252Eeu.a.b"},
+		{envelope.Subject("s", "* >\t", "a.b"), "s.%2A%20%3E%09.a.b"},
+		{envelope.Subject("s", "é", "a.b"), "s.%C3%A9.a.b"},
+		{envelope.Subjects("s", ">"), "s.%3E.>"},
+		{envelope.Filter("ward.events", "", "user.>"), "ward.events.*.user.>"},
+		{envelope.Filter("ward.events", "", "*.deleted"), "ward.events.*.*.deleted"},
+		{envelope.Filter("ward.events", "*", "user.deleted"), "ward.events.%2A.user.deleted"},
 	} {
 		if c.got != c.want {
 			t.Errorf("got %s, want %s", c.got, c.want)
@@ -82,22 +94,26 @@ func TestMalformed(t *testing.T) {
 	if _, ok := errors.AsType[*json.UnmarshalTypeError](err); !ok || !errors.Is(err, envelope.ErrMalformed) || m.ID != "" || m.Type != "" {
 		t.Errorf("Decode: %+v, %v", m, err)
 	}
-	if typ, err := envelope.TypeOf([]byte(`{"data":{}}`)); err != nil || typ != "" {
+	if typ, err := envelope.TypeOf([]byte(`{"data":{}}`)); !errors.Is(err, envelope.ErrMalformed) || typ != "" {
 		t.Errorf("no type: %q, %v", typ, err)
 	}
 }
 
-// A service with a body of its own, as till's, which carries the ID.
-func TestUnmarshalOwnMessage(t *testing.T) {
-	type message[D any] struct {
-		ID   string        `json:"id"`
-		Type envelope.Type `json:"type"`
-		App  string        `json:"app"`
-		Data D             `json:"data"`
+func TestHeadOf(t *testing.T) {
+	at := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	for body, want := range map[string]envelope.Head{
+		`{"type":"user.deleted","timestamp":"2026-12-25T08:00:00Z","data":{"appId":"app","userId":"u","user":{}}}`: {Type: "user.deleted", Timestamp: at, AppID: "app", UserID: "u"},
+		`{"type":"flag.killed","timestamp":"2026-12-25T08:00:00Z","data":{"appId":"app"}}`:                         {Type: "flag.killed", Timestamp: at, AppID: "app"},
+		`{"type":"a.b","timestamp":"2026-12-25T08:00:00Z","data":null}`:                                            {Type: "a.b", Timestamp: at},
+	} {
+		if got, err := envelope.HeadOf([]byte(body)); err != nil || got != want {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
 	}
-	m, err := envelope.Unmarshal[message[struct{ Payment string }]]([]byte(`{"id":"evt_1","type":"payment.succeeded","app":"shop","data":{"payment":"p1"}}`))
-	if err != nil || m.ID != "evt_1" || m.App != "shop" || m.Data.Payment != "p1" {
-		t.Fatalf("%+v, %v", m, err)
+	for _, bad := range []string{``, `[]`, `{"data":{"appId":"app"}}`, `{"type":"a","data":[]}`, `{"type":"a","data":{"appId":5}}`} {
+		if got, err := envelope.HeadOf([]byte(bad)); !errors.Is(err, envelope.ErrMalformed) || got != (envelope.Head{}) {
+			t.Errorf("%s: %+v, %v", bad, got, err)
+		}
 	}
 }
 

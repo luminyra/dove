@@ -13,6 +13,8 @@ import (
 const OrderPaid envelope.Type = "order.paid"
 
 type OrderData struct {
+	AppID   string `json:"appId"`
+	UserID  string `json:"userId"`
 	OrderID string `json:"orderId"`
 }
 
@@ -37,7 +39,7 @@ func (e Events) Handle(ctx context.Context, id string, body []byte) error {
 
 func Example() {
 	body, _ := json.Marshal(envelope.Message[OrderData]{
-		Type: OrderPaid, Timestamp: time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC), Data: OrderData{OrderID: "o7"},
+		Type: OrderPaid, Timestamp: time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC), Data: OrderData{AppID: "acme", UserID: "ada", OrderID: "o7"},
 	})
 	fmt.Println(envelope.Subject("shop.events", "acme", OrderPaid))
 	fmt.Println(string(body))
@@ -52,7 +54,7 @@ func Example() {
 	fmt.Println(events.Handle(context.Background(), "evt_2", []byte("[]")) != nil)
 	// Output:
 	// shop.events.acme.order.paid
-	// {"type":"order.paid","timestamp":"2026-12-15T08:00:00Z","data":{"orderId":"o7"}}
+	// {"type":"order.paid","timestamp":"2026-12-15T08:00:00Z","data":{"appId":"acme","userId":"ada","orderId":"o7"}}
 	// evt_1 paid o7
 	// true
 }
@@ -63,4 +65,12 @@ func ExampleType_MatchesAny() {
 	// Output:
 	// true
 	// false
+}
+
+func ExampleFilter() {
+	fmt.Println(envelope.Filter("shop.events", "acme", "order.>"))
+	fmt.Println(envelope.Filter("shop.events", "", string(OrderPaid)))
+	// Output:
+	// shop.events.acme.order.>
+	// shop.events.*.order.paid
 }
