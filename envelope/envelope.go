@@ -46,22 +46,66 @@ func (t Type) MatchesAny(patterns []string) bool {
 // Subject returns the subject that a service publishes the events of type t
 // of app on: prefix, app and t, joined by dots, such as
 // shop.events.acme.order.paid.
+//
+// The app is always one token of the subject, so that whoever may read
+// Subjects(prefix, app) reads that app's events and no other's. Letters,
+// digits, "-" and "_" stand for themselves and every other byte is written
+// as "%" and two hexadecimal digits: the app acme.eu has
+// shop.events.acme%2Eeu.order.paid. An event of no app has "_" in the app's
+// place, and an app of that very name has "%5F".
 func Subject(prefix, app string, t Type) string {
-	return prefix + "." + app + "." + string(t)
+	return prefix + "." + token(app) + "." + string(t)
 }
 
 // Subjects returns the filter of the subjects of every event of app under
 // prefix, such as shop.events.acme.>. An empty app takes every event under
 // prefix.
 func Subjects(prefix, app string) string {
-	if app != "" {
-		prefix += "." + app
+	if app == "" {
+		return prefix + ".>"
 	}
-	return prefix + ".>"
+	return prefix + "." + token(app) + ".>"
 }
 
-// Message is the body of an event, whose Data is that of its Type. A service
-// whose body has other fields declares its own and decodes it with Unmarshal.
+// Filter returns the filter of the subjects of the events of app whose types
+// are those that types names: a type, such as order.paid, or a pattern in
+// the wildcards of NATS, such as order.> or *.paid. An empty app takes the
+// events of every app: shop.events.*.order.>.
+func Filter(prefix, app, types string) string {
+	if app == "" {
+		return prefix + ".*." + types
+	}
+	return prefix + "." + token(app) + "." + types
+}
+
+// token returns app as one token of a subject.
+func token(app string) string {
+	switch app {
+	case "":
+		return "_"
+	case "_":
+		return "%5F"
+	}
+	var b strings.Builder
+	for i := range len(app) {
+		c := app[i]
+		if c == '-' || c == '_' || '0' <= c && c <= '9' || 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+// Message is the body of an event, whose Data is that of its Type.
+//
+// The data of every event says which app it is of in "appId", and that of an
+// event about a user, or by one, who that is in "userId", where HeadOf reads
+// them. Names are in camel case, and Timestamp, when the event happened, is
+// in UTC. The body has no version: a service adds types and fields, which a
+// receiver ignores until it knows them, and gives what changes its meaning a
+// new type.
 type Message[D any] struct {
 	// ID identifies the event: the Webhook-Id header of a webhook and the ID
 	// of a dove.Message. A repeated delivery carries the same ID, so use it
@@ -76,24 +120,49 @@ type Message[D any] struct {
 // the form of its type. No retry can handle it: a consumer should drop it.
 var ErrMalformed = errors.New("malformed event body")
 
-// Unmarshal decodes body as an M, the whole body of an event. Its error
-// matches ErrMalformed.
-func Unmarshal[M any](body []byte) (M, error) {
-	var m M
-	if err := json.Unmarshal(body, &m); err != nil {
-		var zero M
-		return zero, fmt.Errorf("%w: %w", ErrMalformed, err)
-	}
-	return m, nil
+// Head is what the body of every event says, whatever its type.
+type Head struct {
+	Type      Type
+	Timestamp time.Time
+	// AppID is the app whose event it is, empty for an event of no app.
+	AppID string
+	// UserID is the user whom the event is about, or who did what it tells
+	// of: the ID of a user, or of a machine that acts as one. It is empty for
+	// an event of nobody, such as a release.
+	UserID string
 }
 
-// TypeOf returns the type of the event in body, which is empty when body
-// names none.
+// HeadOf returns the head of the event in body. A body without a type is
+// malformed.
+func HeadOf(body []byte) (Head, error) {
+	m, err := Decode[struct {
+		AppID  string `json:"appId"`
+		UserID string `json:"userId"`
+	}]("", body)
+	if err == nil && m.Type == "" {
+		err = errNoType
+	}
+	if err != nil {
+		return Head{}, err
+	}
+	return Head{Type: m.Type, Timestamp: m.Timestamp, AppID: m.Data.AppID, UserID: m.Data.UserID}, nil
+}
+
+var errNoType = fmt.Errorf("%w: no type", ErrMalformed)
+
+// TypeOf returns the type of the event in body. A body without one is
+// malformed.
 func TypeOf(body []byte) (Type, error) {
-	head, err := Unmarshal[struct {
+	var head struct {
 		Type Type `json:"type"`
-	}](body)
-	return head.Type, err
+	}
+	if err := json.Unmarshal(body, &head); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrMalformed, err)
+	}
+	if head.Type == "" {
+		return "", errNoType
+	}
+	return head.Type, nil
 }
 
 // Decode decodes body, the event whose ID is id, as a Message of D, the data
