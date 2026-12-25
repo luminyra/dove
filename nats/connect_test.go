@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/luminyra/veto"
 	natsgo "github.com/nats-io/nats.go"
 )
 
@@ -49,6 +50,13 @@ func TestCheckURL(t *testing.T) {
 		if err := CheckURL(url); err == nil || !strings.HasPrefix(err.Error(), "must be a URL") || strings.Contains(err.Error(), "SECRET") {
 			t.Errorf("%s: %v", url, err)
 		}
+	}
+}
+
+func TestCheckURLNamesTheSetting(t *testing.T) {
+	err := veto.Field("nats.url", "nats", veto.Required, CheckURL)
+	if err == nil || !strings.HasPrefix(err.Error(), "nats.url must be a URL") {
+		t.Error(err)
 	}
 }
 

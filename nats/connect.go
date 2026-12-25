@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/luminyra/veto"
 	natsgo "github.com/nats-io/nats.go"
 )
 
@@ -120,15 +121,14 @@ func Connect(c Connection, o ConnectOptions) (*natsgo.Conn, error) {
 	return conn, err
 }
 
-func malformed() error { return fmt.Errorf("dove/nats: connection URL is malformed: %w", errURL) }
+func malformed() error { return fmt.Errorf("dove/nats: connection URL is malformed: %v", errURL) }
 
-var errURL = errors.New("must be a URL such as nats://host:4222, or several separated by commas")
+var errURL = veto.Fail("INVALID_URL", "must be a URL such as nats://host:4222, or several separated by commas")
 
 // CheckURL reports whether [Connect] can read url, as a configuration is
 // checked, and connects to nothing. An empty URL is fine: whether one is
 // required is for the service to say. The error does not quote the URL, which
-// may hold a password, and says what it must be, to follow the name of the
-// setting:
+// may hold a password. It is one of veto's, which names the setting:
 //
 //	veto.Field("nats.url", cfg.NATS.URL, veto.Required, nats.CheckURL)
 func CheckURL(url string) error {
