@@ -85,9 +85,47 @@ package that any service can import. The `envelope` module,
 requires nothing but the standard library, neither dove nor NATS:
 
 - `envelope.Type`, with `Matches` and `MatchesAny` for patterns such as `order.*`;
-- `envelope.Subject(prefix, app, type)` and the filter `envelope.Subjects(prefix, app)`;
+- `envelope.Subject(prefix, app, type)` and the filters `envelope.Subjects(prefix, app)` and `envelope.Filter(prefix, app, types)`;
 - `envelope.Message[D]`, the JSON body `{"type":…,"timestamp":…,"data":…}`, whose ID travels outside it;
-- `TypeOf`, `Decode` and `Deliver` to read a body, and `Unmarshal` for a service whose body has other fields.
+- `TypeOf`, `Decode` and `Deliver` to read a body, and `HeadOf` for what every body says.
+
+Every service keeps to the same contract, so that a program can read the events of any:
+
+| | |
+|---|---|
+| App | `data.appId`, in every event |
+| User | `data.userId`: whom the event is about, or who did what it tells of, a user or a machine that acts as one. An event of nobody, such as a release, has none |
+| Event ID | Not in the body: dove's message ID, the `Dove-Id` header on NATS, and the `webhook-id` header of a webhook. A repeated delivery, and the same event by either way, has the same ID. Drop one already handled |
+| Time | `timestamp`, when it happened, RFC 3339 in UTC |
+| Names | Camel case, those of the service's API |
+| Version | None. A service adds types and fields, which a receiver ignores until it knows them; what changes its meaning gets a new type |
+| Subject | `<prefix>.<app>.<type>`, such as `shop.events.acme.order.paid` |
+
+What concerns several apps, such as a user they share, is an event for each,
+with an ID and an `appId` of its own.
+
+The app is always one token of the subject: letters, digits, `-` and `_`
+stand for themselves, and any other byte is written as `%` and two hexadecimal
+digits, so the app `acme.eu` has `shop.events.acme%2Eeu.order.paid`. An event
+of no app has `_` in that place. `Subjects(prefix, "acme")` is
+`shop.events.acme.>`, and `Filter(prefix, "", "order.>")` is
+`shop.events.*.order.>`, for every app.
+
+### Let an app read its own events alone
+
+On JetStream, a permission to subscribe to `shop.events.acme.>` is not what
+counts: the server delivers whatever a consumer filters to an inbox. Give the
+app's account the permission to publish on these, with `acme` as the name of
+its durable, and no wider one:
+
+- `$JS.API.CONSUMER.CREATE.<stream>.acme.shop.events.acme.>`, which names the filter. Without a filter at its end, `$JS.API.CONSUMER.CREATE.<stream>.acme` would let it read every app's events;
+- `$JS.API.CONSUMER.INFO.<stream>.acme`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.acme` and `$JS.ACK.<stream>.acme.>`;
+- `$JS.API.STREAM.INFO.KV_<bucket>` and `$JS.API.DIRECT.GET.KV_<bucket>.>`, where dove counts rejected deliveries. The bucket is `DOVE_META_` and the first 16 hexadecimal digits of the SHA-256 of the length of the stream's name, a colon and the name, such as `11:WARD_EVENTS`.
+
+Let it subscribe to an inbox of its own, such as `_INBOX.acme.>`, which it sets
+with `natsgo.CustomInboxPrefix("_INBOX.acme")` in `ConnectOptions.Options`:
+with `_INBOX.>`, it would see what the server answers to other accounts. The
+[configuration that the tests use](nats/testdata/permissions.conf) is complete.
 
 A body that does not decode, or whose data does not fit its type, fails with
 `envelope.ErrMalformed`. A service's SDK gives each event to a function of its

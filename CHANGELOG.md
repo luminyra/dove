@@ -4,7 +4,18 @@
 
 ### Added
 
+- envelope: `Filter` returns the filter of some types of an app's events, or of every app's, such as `ward.events.*.user.>`. `HeadOf` reads what every body says: the type, the time, `data.appId` and `data.userId`.
+- The README states the contract that the events of every service keep, and the NATS permissions that let an app read its own alone, which a test proves against a server.
 - nats: with `ConnectOptions.Retry`, `Connect` logs why the first connection fails, at Warn and again when the reason changes, and the connection once it is up, at Info. Before, a service that started without NATS said nothing about it.
+
+### Changed
+
+- envelope: `Subject` and `Subjects` write the app as one token of the subject, with any byte but letters, digits, `-` and `_` as `%XX`, and an event of no app with `_`. Before, the filter of the app `acme` also took the events of an app `acme.eu`, and an app named `*` or `>` stood for others. The subjects of apps without such characters stay the same.
+- envelope: `TypeOf` fails with `ErrMalformed` for a body without a type, which receivers used to drop in silence.
+
+### Removed
+
+- envelope: `Unmarshal`, for services with a body of their own. Every service has the common one.
 
 ## [nats 0.9.0] - 2026-12-24
 
