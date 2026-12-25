@@ -5,7 +5,9 @@
 ### Added
 
 - envelope: `Filter` returns the filter of some types of an app's events, or of every app's, such as `ward.events.*.user.>`. `HeadOf` reads what every body says: the type, the time, `data.appId` and `data.userId`.
-- The README states the contract that the events of every service keep, and the NATS permissions that let an app read its own alone, which a test proves against a server.
+- The README states the contract that the events of every service keep, and how an app gets its own events alone: an account of its own at NATS, that imports one consumer. A test proves it against a server.
+- nats: `NewGrantConsumer` and `NewGrantSource` read a consumer that the operator of a NATS server made for an app, a `Grant`. They need the right to pull from it and to acknowledge, and no other: they never look at a consumer or a stream, or make one. `Grant.APIPrefix` says where the app's account has the import, `$JS.grant.API` by default.
+- envelope: `ForApp` checks that a body is of the app that a receiver serves.
 - nats: with `ConnectOptions.Retry`, `Connect` logs why the first connection fails, at Warn, and the connection once it is up, at Info. Before, a service that started without NATS said nothing about it.
 - nats: a `Subscriber` warns when its stream takes no subject of the topic. JetStream makes a consumer with such a filter, too, and nothing ever arrives. An account without the permission for `$JS.API.STREAM.INFO.<stream>` goes without the warning, and NATS reports the refused request, which the connection logs once.
 
