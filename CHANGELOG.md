@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [envelope 0.2.0, nats 0.10.0, smtp 0.5.0] - 2026-12-27
+
+Released as `envelope/v0.2.0`, `nats/v0.10.0`, `smtp/v0.5.0`.
+
 ### Added
 
 - smtp: `Config.Dial` opens the connection to the mail server, for a service whose users choose that server: with the `DialContext` of trans's `client.Guard` it reaches no internal address.
