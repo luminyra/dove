@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.6.1, nats 0.10.1, outbox 0.6.1, smtp 0.5.1] - 2026-12-29
+
+Released as `v0.6.1`, `nats/v0.10.1`, `outbox/v0.6.1`, `smtp/v0.5.1`.
+
+### Dependencies
+
+- [`dove`](https://github.com/luminyra/dove/compare/v0.6.0...v0.6.1) updates its Go module dependencies, including `codec v0.7.1`, `conc v0.6.0`, `resil v0.8.1`, `rx v0.3.3`.
+- [`nats`](https://github.com/luminyra/dove/compare/nats/v0.10.0...nats/v0.10.1) updates its Go module dependencies, including `resil v0.8.1`, `veto v0.4.1`.
+- [`outbox`](https://github.com/luminyra/dove/compare/outbox/v0.6.0...outbox/v0.6.1) updates its Go module dependencies, including `resil v0.8.1`.
+- [`smtp`](https://github.com/luminyra/dove/compare/smtp/v0.5.0...smtp/v0.5.1) updates its Go module dependencies, including `veto v0.4.1`.
+
 ## [envelope 0.2.0, nats 0.10.0, smtp 0.5.0] - 2026-12-27
 
 Released as `envelope/v0.2.0`, `nats/v0.10.0`, `smtp/v0.5.0`.
