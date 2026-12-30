@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
+Released as `v0.7.0`.
+
 ### Added
 
 - `Consumer.Discards` counts the messages that a consumer without a `DeadLetter` gave up and acknowledged. Before, only the error log told of them; `DeadLetterDrops` still counts those that were too large to archive.
