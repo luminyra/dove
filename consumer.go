@@ -67,7 +67,9 @@ type ConsumerConfig struct {
 	// Backoff of the delivery's rejections instead, and Fetch retries and
 	// protective rejections wait at most 30s.
 	Backoff resil.Retry
-	// DeadLetter publishes exhausted or permanent failures. Nil logs and acknowledges them.
+	// DeadLetter publishes exhausted or permanent failures. Nil logs and
+	// acknowledges them, so they are lost: Start warns about it, and
+	// Consumer.Discards counts them.
 	DeadLetter Publisher
 	// DeadLetterTopic maps the original topic to a dead-letter topic. Nil appends ".dlq".
 	DeadLetterTopic func(topic string) string
@@ -96,6 +98,7 @@ type Consumer struct {
 	sourceInfo      SourceInfo
 	rejectWarn      sync.Once
 	deadLetterDrops atomic.Uint64
+	discards        atomic.Uint64
 	cfg             ConsumerConfig
 	done            chan struct{}
 	closeSource     func() error
@@ -183,6 +186,11 @@ func (c *Consumer) Start(ctx context.Context) error {
 			}
 		}
 		c.h = h
+	}
+	// An inbox logs its failures itself and leaves nothing to dead-letter.
+	if _, direct := c.src.(*inboxSource); c.cfg.DeadLetter == nil && !direct {
+		c.cfg.Logger.WarnContext(ctx, "no DeadLetter configured: a message that fails permanently or uses up its attempts is lost",
+			"topic", c.sourceInfo.Topic, "group", c.sourceInfo.Group, "max_attempts", c.cfg.MaxAttempts)
 	}
 	base := context.WithoutCancel(ctx)
 	fetch, stopFetch := context.WithCancelCause(base)
@@ -481,6 +489,11 @@ func releaseIfRevoked(ctx context.Context, d Delivery, err error) error {
 // DeadLetterDrops counts originals acknowledged after ErrTooLarge prevented archival.
 func (c *Consumer) DeadLetterDrops() uint64 { return c.deadLetterDrops.Load() }
 
+// Discards counts messages given up, after a permanent failure or the last
+// attempt, and acknowledged without archival because the configuration has no
+// DeadLetter. DeadLetterDrops does not include them.
+func (c *Consumer) Discards() uint64 { return c.discards.Load() }
+
 func validDestination(s string) bool {
 	return s != "" && !strings.ContainsAny(s, "*> \t\r\n\x00") && !slices.Contains(strings.Split(s, "."), "")
 }
@@ -561,8 +574,14 @@ func (c *Consumer) settle(ctx context.Context, d Delivery, msg Message, attempt 
 			}
 			break
 		}
+		return d.Ack(ctx)
 	}
-	return d.Ack(ctx)
+	// A message whose acknowledgement fails is redelivered, not lost.
+	if err := d.Ack(ctx); err != nil {
+		return err
+	}
+	c.discards.Add(1)
+	return nil
 }
 
 // Wait waits for termination and returns the fatal source error, if any.

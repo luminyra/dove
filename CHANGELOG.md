@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Consumer.Discards` counts the messages that a consumer without a `DeadLetter` gave up and acknowledged. Before, only the error log told of them; `DeadLetterDrops` still counts those that were too large to archive.
+
+### Changed
+
+- A consumer without a `DeadLetter` logs one warning at `Start`: a message that fails permanently or uses up its attempts is lost. An `Inbox` does not, as it has no redelivery.
+
 ## [0.6.1, nats 0.10.1, outbox 0.6.1, smtp 0.5.1] - 2026-12-29
 
 Released as `v0.6.1`, `nats/v0.10.1`, `outbox/v0.6.1`, `smtp/v0.5.1`.

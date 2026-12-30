@@ -182,6 +182,93 @@ func TestConsumerDeadLetterAndFailedPublish(t *testing.T) {
 	})
 }
 
+// Without a DeadLetter, a message given up is acknowledged and counted, and
+// Start says once that this can happen.
+func TestConsumerWithoutDeadLetterCountsDiscards(t *testing.T) {
+	const warning = "no DeadLetter configured"
+	run := func(t *testing.T, cfg ConsumerConfig, batch bool) (*Consumer, string) {
+		m := NewMemory()
+		if cfg.DeadLetter != nil {
+			cfg.DeadLetter = m
+		}
+		var logs bytes.Buffer
+		cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+		cfg.MaxAttempts, cfg.Backoff = 2, resil.Retry{Delay: time.Millisecond}
+		fail := func(msg Message) error {
+			switch msg.ID {
+			case "permanent":
+				return Permanent(errors.New("invalid"))
+			case "exhausted":
+				return errors.New("unavailable")
+			}
+			return nil
+		}
+		src := testSubscribe(t, m, "orders", "p")
+		c := NewConsumer(src, func(_ context.Context, msg Message) error { return fail(msg) }, cfg)
+		if batch {
+			c = NewBatchConsumer(src, func(_ context.Context, msgs []Message) error {
+				failed := map[int]error{}
+				for i, msg := range msgs {
+					if err := fail(msg); err != nil {
+						failed[i] = err
+					}
+				}
+				return &BatchError{Failed: failed}
+			}, BatchConfig{ConsumerConfig: cfg})
+		}
+		if err := c.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		publish(t, m, Message{Topic: "orders", ID: "fine"}, Message{Topic: "orders", ID: "permanent"}, Message{Topic: "orders", ID: "exhausted"})
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if err := c.Shutdown(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return c, logs.String()
+	}
+	for _, order := range []Ordering{OrderNone, OrderByKey} {
+		for _, batch := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				c, logs := run(t, ConsumerConfig{Ordering: order}, batch)
+				if c.Discards() != 2 || c.DeadLetterDrops() != 0 || strings.Count(logs, warning) != 1 {
+					t.Fatalf("order %v, batch %v: %d discards, %d drops\n%s", order, batch, c.Discards(), c.DeadLetterDrops(), logs)
+				}
+				c, logs = run(t, ConsumerConfig{Ordering: order, DeadLetter: NewMemory()}, batch)
+				if c.Discards() != 0 || strings.Contains(logs, warning) {
+					t.Fatalf("with DeadLetter, order %v, batch %v: %d discards\n%s", order, batch, c.Discards(), logs)
+				}
+			})
+		}
+	}
+}
+
+// A message whose acknowledgement fails comes back, so it is not lost yet.
+func TestDiscardsCountsAcknowledgedMessages(t *testing.T) {
+	c := NewConsumer(nil, nil, ConsumerConfig{Logger: slog.New(slog.DiscardHandler)})
+	failure := errors.New("connection lost")
+	d := &deliveryStub{settleErr: failure}
+	if err := c.settle(t.Context(), d, Message{Topic: "orders"}, 1, Permanent(errors.New("invalid"))); !errors.Is(err, failure) || c.Discards() != 0 {
+		t.Fatalf("%d discards, error %v", c.Discards(), err)
+	}
+}
+
+// An inbox has no redelivery and logs its failures itself.
+func TestInboxDoesNotWarnAboutDeadLetters(t *testing.T) {
+	var logs bytes.Buffer
+	r, err := NewDirect(DirectConfig{}).Listen("orders", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := NewInbox(r, func(context.Context, Message) error { return nil }, InboxConfig{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	if err := i.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.Shutdown(t.Context()); err != nil || logs.Len() != 0 {
+		t.Fatalf("error %v, logs %s", err, logs.String())
+	}
+}
+
 func TestConsumerConcurrencyGracefulAndForcedShutdown(t *testing.T) {
 	for _, force := range []bool{true, false} {
 		synctest.Test(t, func(t *testing.T) {
