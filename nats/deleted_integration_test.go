@@ -228,8 +228,10 @@ func (r restartable) docker(command string) {
 	}
 }
 
+// dial skips the lookup of the host, a made-up name that only the dialer needs
+// to know: where DNS takes seconds to refuse it, Conn.Close waits for that.
 func (r restartable) dial() (*natsgo.Conn, error) {
-	return natsgo.Connect("nats://restarted:4222", natsgo.SetCustomDialer(containerDialer(r.container)), natsgo.MaxReconnects(-1),
+	return natsgo.Connect("nats://restarted:4222", natsgo.SetCustomDialer(containerDialer(r.container)), natsgo.SkipHostLookup(), natsgo.MaxReconnects(-1),
 		natsgo.ReconnectWait(100*time.Millisecond), natsgo.RetryOnFailedConnect(true))
 }
 
