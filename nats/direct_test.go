@@ -264,6 +264,7 @@ func directFor(t *testing.T, cfg DirectConfig) (*Direct, *fakeConn) {
 }
 
 func TestDirectContract(t *testing.T) {
+	t.Parallel()
 	dovetest.RunDirect(t, func(t *testing.T) dove.DirectBroker {
 		d, _ := directFor(t, DirectConfig{})
 		return d

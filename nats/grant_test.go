@@ -239,6 +239,7 @@ func TestGrantPullAndSettle(t *testing.T) {
 
 // What the operator has to mend is told, and does not end a dove.Consumer.
 func TestGrantFailures(t *testing.T) {
+	t.Parallel()
 	for answer, want := range map[string]string{"503": "does not exist", "": "does not exist", "409 Consumer Deleted": "409 Consumer Deleted", "400 Bad Request": "400 Bad Request"} {
 		t.Run(answer, func(t *testing.T) {
 			_, conn := newPullServer(t, func(string) []string { return []string{answer} })

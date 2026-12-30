@@ -263,6 +263,7 @@ func brokenServer(t *testing.T, serve func(*net.TCPConn)) (addr string, tries *a
 // servers that fail each in its way, and with errors that name the client's
 // port, which is another one each time.
 func TestConnectRetryLogsOnce(t *testing.T) {
+	t.Parallel()
 	reset, resets := brokenServer(t, func(c *net.TCPConn) { _ = c.SetLinger(0); _ = c.Close() })
 	silent, silences := brokenServer(t, func(c *net.TCPConn) { _, _ = io.Copy(io.Discard, c); _ = c.Close() })
 	for name, servers := range map[string][]string{

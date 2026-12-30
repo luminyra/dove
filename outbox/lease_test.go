@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luminyra/dove"
@@ -125,26 +126,28 @@ func TestLeaseTakeoverAfterCrash(t *testing.T) {
 // A relay stops publishing a lane after half its lease, so that it never
 // publishes once another relay may have taken the lane.
 func TestPublicationEndsWithinTheLease(t *testing.T) {
-	o := openOutbox(t)
-	stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k", ID: "1"}, dove.Message{Topic: "orders", Key: "j", ID: "2"})
-	var deadlines []time.Duration
-	r := o.Relay(relaySinkFunc(func(ctx context.Context, _ ...dove.Message) error {
-		d, _ := ctx.Deadline()
-		deadlines = append(deadlines, time.Until(d))
-		<-ctx.Done()
-		return ctx.Err()
-	}), RelayConfig{Lease: 200 * time.Millisecond, Retry: resil.Retry{Attempts: 1}})
-	if err := r.poll(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-	// Each lane has its own lease; both publications stopped at its half.
-	if len(deadlines) != 2 || slices.Max(deadlines) > 100*time.Millisecond {
-		t.Fatalf("deadlines %v", deadlines)
-	}
-	var retries int
-	if err := o.db.QueryRow("SELECT COUNT(*) FROM dove_outbox WHERE retry_at > 0 AND attempts = 1").Scan(&retries); err != nil || retries != 2 {
-		t.Fatalf("%d rows wait for a retry, %v", retries, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		o := openOutbox(t)
+		stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k", ID: "1"}, dove.Message{Topic: "orders", Key: "j", ID: "2"})
+		var deadlines []time.Duration
+		r := o.Relay(relaySinkFunc(func(ctx context.Context, _ ...dove.Message) error {
+			d, _ := ctx.Deadline()
+			deadlines = append(deadlines, time.Until(d))
+			<-ctx.Done()
+			return ctx.Err()
+		}), RelayConfig{Lease: 200 * time.Millisecond, Retry: resil.Retry{Attempts: 1}})
+		if err := r.poll(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		// Each lane has its own lease; both publications stopped at its half.
+		if len(deadlines) != 2 || slices.Max(deadlines) > 100*time.Millisecond {
+			t.Fatalf("deadlines %v", deadlines)
+		}
+		var retries int
+		if err := o.db.QueryRow("SELECT COUNT(*) FROM dove_outbox WHERE retry_at > 0 AND attempts = 1").Scan(&retries); err != nil || retries != 2 {
+			t.Fatalf("%d rows wait for a retry, %v", retries, err)
+		}
+	})
 }
 
 // Relays polling at the same instant, as Every aligns them, forward each
@@ -484,21 +487,23 @@ func TestSettleErrors(t *testing.T) {
 // batch took it is not a failed attempt, so a slow broker makes no dead
 // letters; the next poll publishes it.
 func TestPublicationBudgetIsNotAFailure(t *testing.T) {
-	o := openOutbox(t)
-	stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k", ID: "1"}, dove.Message{Topic: "orders", Key: "k", ID: "2"})
-	r := o.Relay(relaySinkFunc(func(ctx context.Context, ms ...dove.Message) error {
-		if ms[0].ID == "1" {
-			return nil
+	synctest.Test(t, func(t *testing.T) {
+		o := openOutbox(t)
+		stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k", ID: "1"}, dove.Message{Topic: "orders", Key: "k", ID: "2"})
+		r := o.Relay(relaySinkFunc(func(ctx context.Context, ms ...dove.Message) error {
+			if ms[0].ID == "1" {
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}), RelayConfig{Lease: 200 * time.Millisecond, MaxAttempts: 1, Retry: resil.Retry{Attempts: 1}})
+		if err := r.poll(t.Context()); err != nil {
+			t.Fatal(err)
 		}
-		<-ctx.Done()
-		return ctx.Err()
-	}), RelayConfig{Lease: 200 * time.Millisecond, MaxAttempts: 1, Retry: resil.Retry{Attempts: 1}})
-	if err := r.poll(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	var sent, attempts, dead int
-	var retry int64
-	if err := o.db.QueryRow("SELECT COUNT(sent), SUM(attempts), COUNT(dead), MAX(retry_at) FROM dove_outbox").Scan(&sent, &attempts, &dead, &retry); err != nil || sent != 1 || attempts != 0 || dead != 0 || retry != 0 {
-		t.Fatalf("sent %d, attempts %d, dead %d, retry_at %d, %v", sent, attempts, dead, retry, err)
-	}
+		var sent, attempts, dead int
+		var retry int64
+		if err := o.db.QueryRow("SELECT COUNT(sent), SUM(attempts), COUNT(dead), MAX(retry_at) FROM dove_outbox").Scan(&sent, &attempts, &dead, &retry); err != nil || sent != 1 || attempts != 0 || dead != 0 || retry != 0 {
+			t.Fatalf("sent %d, attempts %d, dead %d, retry_at %d, %v", sent, attempts, dead, retry, err)
+		}
+	})
 }

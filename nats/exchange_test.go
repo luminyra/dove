@@ -24,6 +24,7 @@ func exchangeFor(t *testing.T, cfg ExchangeConfig) (*Exchange, *fakeConn) {
 }
 
 func TestExchangeContract(t *testing.T) {
+	t.Parallel()
 	dovetest.RunRequest(t, func(t *testing.T) dove.RequestBroker {
 		x, _ := exchangeFor(t, ExchangeConfig{})
 		return x

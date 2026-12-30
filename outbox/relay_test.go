@@ -125,37 +125,39 @@ func TestRelaySchedulingAndRetention(t *testing.T) {
 }
 
 func TestRelayReplaysAfterMarkFailure(t *testing.T) {
-	o := openOutbox(t)
-	stageForRelay(t, o, dove.Message{Topic: "orders.created", ID: "stable"})
-	execRelaySQL(t, o, "CREATE TRIGGER fail_mark BEFORE UPDATE OF sent ON dove_outbox BEGIN SELECT RAISE(ABORT,'mark failed'); END")
-	var seen []string
-	sink := relaySinkFunc(func(_ context.Context, ms ...dove.Message) error {
-		for _, m := range ms {
-			seen = append(seen, m.ID)
+	synctest.Test(t, func(t *testing.T) {
+		o := openOutbox(t)
+		stageForRelay(t, o, dove.Message{Topic: "orders.created", ID: "stable"})
+		execRelaySQL(t, o, "CREATE TRIGGER fail_mark BEFORE UPDATE OF sent ON dove_outbox BEGIN SELECT RAISE(ABORT,'mark failed'); END")
+		var seen []string
+		sink := relaySinkFunc(func(_ context.Context, ms ...dove.Message) error {
+			for _, m := range ms {
+				seen = append(seen, m.ID)
+			}
+			return nil
+		})
+		r := o.Relay(sink, RelayConfig{})
+		if err := r.poll(t.Context()); err == nil {
+			t.Fatal("mark failure lost")
 		}
-		return nil
+		execRelaySQL(t, o, "DROP TRIGGER fail_mark")
+		// The failed settlement kept the lane's lease; another relay takes the
+		// lane over once it expires.
+		restarted := o.Relay(sink, RelayConfig{})
+		if err := restarted.poll(t.Context()); err != nil || len(seen) != 1 {
+			t.Fatal("lane taken before its lease expired", seen, err)
+		}
+		execRelaySQL(t, o, "UPDATE dove_outbox_lanes SET expires=1")
+		if err := restarted.poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := restarted.poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(seen, []string{"stable", "stable"}) {
+			t.Fatal(seen)
+		}
 	})
-	r := o.Relay(sink, RelayConfig{})
-	if err := r.poll(t.Context()); err == nil {
-		t.Fatal("mark failure lost")
-	}
-	execRelaySQL(t, o, "DROP TRIGGER fail_mark")
-	// The failed settlement kept the lane's lease; another relay takes the
-	// lane over once it expires.
-	restarted := o.Relay(sink, RelayConfig{})
-	if err := restarted.poll(t.Context()); err != nil || len(seen) != 1 {
-		t.Fatal("lane taken before its lease expired", seen, err)
-	}
-	execRelaySQL(t, o, "UPDATE dove_outbox_lanes SET expires=1")
-	if err := restarted.poll(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := restarted.poll(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(seen, []string{"stable", "stable"}) {
-		t.Fatal(seen)
-	}
 }
 
 func TestRelayCleanupClaim(t *testing.T) {
@@ -536,21 +538,23 @@ func TestRelayRetriesFailedSettlement(t *testing.T) {
 		marked   bool
 	}{{2, true}, {3, false}} {
 		t.Run(fmt.Sprint(test.failures), func(t *testing.T) {
-			o := openOutbox(t)
-			stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k", ID: "1"})
-			execRelaySQL(t, o, "CREATE TRIGGER flaky_settle BEFORE UPDATE OF owner ON dove_outbox_lanes WHEN NEW.owner IS NULL BEGIN SELECT flaky(); END")
-			flakyFailures.Store(test.failures)
-			t.Cleanup(func() { flakyFailures.Store(0) })
-			published := 0
-			r := o.Relay(relaySinkFunc(func(context.Context, ...dove.Message) error { published++; return nil }), RelayConfig{})
-			err := r.poll(t.Context())
-			if test.marked != (err == nil) || published != 1 {
-				t.Fatal(published, err)
-			}
-			var expires int64
-			if err := o.db.QueryRow("SELECT expires FROM dove_outbox_lanes").Scan(&expires); err != nil || test.marked != (expires == 0) || test.marked != (pending(t, o) == 0) {
-				t.Fatal(expires, pending(t, o), err)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				o := openOutbox(t)
+				stageForRelay(t, o, dove.Message{Topic: "orders", Key: "k", ID: "1"})
+				execRelaySQL(t, o, "CREATE TRIGGER flaky_settle BEFORE UPDATE OF owner ON dove_outbox_lanes WHEN NEW.owner IS NULL BEGIN SELECT flaky(); END")
+				flakyFailures.Store(test.failures)
+				t.Cleanup(func() { flakyFailures.Store(0) })
+				published := 0
+				r := o.Relay(relaySinkFunc(func(context.Context, ...dove.Message) error { published++; return nil }), RelayConfig{})
+				err := r.poll(t.Context())
+				if test.marked != (err == nil) || published != 1 {
+					t.Fatal(published, err)
+				}
+				var expires int64
+				if err := o.db.QueryRow("SELECT expires FROM dove_outbox_lanes").Scan(&expires); err != nil || test.marked != (expires == 0) || test.marked != (pending(t, o) == 0) {
+					t.Fatal(expires, pending(t, o), err)
+				}
+			})
 		})
 	}
 }
